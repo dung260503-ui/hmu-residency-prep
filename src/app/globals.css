@@ -1,0 +1,475 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * HMU HERITAGE DESIGN SYSTEM — TRẮNG · ĐỎ · XANH (ĐẠI HỌC Y HÀ NỘI)
+ * - Trắng blouse / sứ y khoa (#FFFFFF / #F7F9FC): không gian đọc dài không mỏi mắt
+ * - Xanh Y Hà Nội (#0F3D82 / #0B2F66): trục cấu trúc học thuật, tin cậy, chuẩn mực
+ * - Đỏ son Y Hà Nội (#B91C1C / #991B1B): điểm nhấn danh giá, đếm ngược, cảnh báo lâm sàng
+ */
+:root {
+  --hmu-blue: #0f3d82;
+  --hmu-blue-deep: #0b2f66;
+  --hmu-blue-soft: #eef4ff;
+  --hmu-red: #b91c1c;
+  --hmu-red-deep: #991b1b;
+  --hmu-red-soft: #fef2f2;
+
+  --bg-canvas: #f7f9fc;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f5fa;
+  --border-hairline: #e2e8f0;
+  --text-primary: #0c1829;
+  --text-secondary: #475569;
+  --accent-primary: #0f3d82;
+  --accent-primary-hover: #0b2f66;
+  --accent-blue: #1d4ed8;
+  --accent-alert: #b91c1c;
+  --accent-alert-bg: #fef2f2;
+}
+
+.dark {
+  --hmu-blue: #3b82f6;
+  --hmu-blue-deep: #2563eb;
+  --hmu-blue-soft: rgba(15, 61, 130, 0.28);
+  --hmu-red: #ef4444;
+  --hmu-red-deep: #dc2626;
+  --hmu-red-soft: rgba(185, 28, 28, 0.22);
+
+  --bg-canvas: #09101f;
+  --bg-surface: #10192d;
+  --bg-subtle: #16223b;
+  --border-hairline: #1f2f4d;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --accent-primary: #60a5fa;
+  --accent-primary-hover: #93c5fd;
+  --accent-blue: #60a5fa;
+  --accent-alert: #f87171;
+  --accent-alert-bg: rgba(153, 27, 27, 0.28);
+}
+
+@theme inline {
+  --font-sans: var(--font-be-vietnam-pro), var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: var(--font-newsreader), Georgia, 'Times New Roman', serif;
+  --font-reading: var(--font-inter), var(--font-be-vietnam-pro), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Map primary brand scale to HMU Academic Royal Blue (eliminates generic AI teal-green across all 16 routes) */
+  --color-teal-50: #f0f5ff;
+  --color-teal-100: #e0ebff;
+  --color-teal-200: #c2d7fe;
+  --color-teal-300: #93b8fd;
+  --color-teal-400: #5c91f8;
+  --color-teal-500: #1e56b5;
+  --color-teal-600: #0f3d82;
+  --color-teal-700: #0b2f66;
+  --color-teal-800: #092552;
+  --color-teal-900: #071c3f;
+  --color-teal-950: #04122b;
+
+  /* Harmonize secondary sky tokens into clean clinical blue */
+  --color-sky-50: #f0f6ff;
+  --color-sky-100: #e0edff;
+  --color-sky-200: #bad6ff;
+  --color-sky-600: #1d4ed8;
+  --color-sky-700: #1e40af;
+  --color-sky-800: #1e3a8a;
+
+  /* Refine crimson/rose tokens to authentic HMU Academic Crimson Red */
+  --color-rose-50: #fef2f2;
+  --color-rose-100: #fee2e2;
+  --color-rose-200: #fecaca;
+  --color-rose-300: #fca5a5;
+  --color-rose-400: #f87171;
+  --color-rose-500: #dc2626;
+  --color-rose-600: #b91c1c;
+  --color-rose-700: #991b1b;
+  --color-rose-800: #7f1d1d;
+  --color-rose-900: #651515;
+  --color-rose-950: #450a0a;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overscroll-behavior-y: none;
+  touch-action: manipulation;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS Safari from auto-zooming the entire screen when focusing inputs/selects */
+@media (max-width: 639px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+h1, h2, h3, h4 {
+  font-family: var(--font-sans);
+  letter-spacing: -0.015em;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  letter-spacing: -0.02em;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature HMU Tricolor Top Accent Bar (Xanh Y Hà Nội → Đỏ son HMU) */
+.hmu-heritage-bar {
+  background: linear-gradient(90deg, #0b2f66 0%, #0f3d82 62%, #b91c1c 62%, #dc2626 100%);
+}
+
+/* Crisp Editorial Elevation (never flat, never blurry AI-glow) */
+.hmu-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 1px 2px rgba(11, 47, 102, 0.04), 0 4px 12px -2px rgba(11, 47, 102, 0.03);
+}
+
+.dark .hmu-surface {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 6px 16px -4px rgba(0, 0, 0, 0.35);
+}
+
+/* Tactile micro-feedback on interactive buttons (GPU transform only — zero layout shift) */
+button:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+/* Performance: skip offscreen layout/paint for long 321-lesson lists and question banks */
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
+}
+
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+
+/* Interactive App Guide animated spotlight ring (HMU Blue + Crimson pulse) */
+@keyframes guide-pulse-ring {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(15, 61, 130, 0.52), 0 0 0 4px rgba(15, 61, 130, 0.3);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(185, 28, 28, 0), 0 0 0 4px rgba(185, 28, 28, 0.55);
+  }
+}
+
+.guide-spotlight {
+  position: relative;
+  z-index: 35 !important;
+  animation: guide-pulse-ring 1.5s ease-in-out infinite;
+  border-radius: 0.85rem;
+}
+
+/* Safe area insets for iPhone / iPad PWA standalone mode */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Editorial Medical Reading Typography (Oxford / NEJM / AMBOSS Monograph Clarity) */
+.medical-prose {
+  font-family: var(--font-reading);
+  font-size: 0.96875rem; /* 15.5px mobile */
+  line-height: 1.78;
+  color: var(--text-primary);
+  max-width: 74ch;
+}
+
+@media (min-width: 640px) {
+  .medical-prose {
+    font-size: 1rem; /* 16px desktop */
+  }
+}
+
+.reading-scale-sm .medical-prose {
+  font-size: 0.9rem;
+  line-height: 1.72;
+}
+.reading-scale-md .medical-prose {
+  font-size: 1rem;
+  line-height: 1.8;
+}
+.reading-scale-lg .medical-prose {
+  font-size: 1.125rem;
+  line-height: 1.85;
+}
+.reading-scale-xl .medical-prose {
+  font-size: 1.25rem;
+  line-height: 1.9;
+}
+
+.hmu-user-highlight {
+  background-color: rgba(253, 224, 71, 0.52);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0.05em 0.12em;
+}
+.dark .hmu-user-highlight {
+  background-color: rgba(217, 119, 6, 0.42);
+}
+
+/* Active Recall — User-Selected Custom Cloze (persists per lesson; tap to reveal/hide) */
+.hmu-custom-cloze {
+  display: inline;
+  background-color: #dbeafe;
+  color: transparent !important;
+  text-shadow: none !important;
+  border: 1px dashed #2563eb;
+  border-radius: 5px;
+  padding: 0.04em 0.28em;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+.hmu-custom-cloze:hover {
+  background-color: #bfdbfe;
+}
+.dark .hmu-custom-cloze {
+  background-color: rgba(30, 58, 138, 0.85);
+  border-color: #60a5fa;
+}
+.dark .hmu-custom-cloze:hover {
+  background-color: rgba(37, 99, 235, 0.8);
+}
+
+/* Active Recall — Auto-Cloze Mode on all bold high-yield keywords (tap any chip to reveal) */
+.hmu-auto-cloze-active .medical-prose p strong,
+.hmu-auto-cloze-active .medical-prose li strong,
+.hmu-auto-cloze-active .medical-prose td strong,
+.hmu-auto-cloze-active .medical-prose blockquote strong {
+  background-color: #e2e8f0;
+  color: transparent !important;
+  text-shadow: none !important;
+  border: 1px dashed #64748b;
+  border-radius: 5px;
+  padding: 0.04em 0.24em;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+.hmu-auto-cloze-active .medical-prose p strong:hover,
+.hmu-auto-cloze-active .medical-prose li strong:hover,
+.hmu-auto-cloze-active .medical-prose td strong:hover,
+.hmu-auto-cloze-active .medical-prose blockquote strong:hover {
+  background-color: #cbd5e1;
+}
+.dark .hmu-auto-cloze-active .medical-prose p strong,
+.dark .hmu-auto-cloze-active .medical-prose li strong,
+.dark .hmu-auto-cloze-active .medical-prose td strong,
+.dark .hmu-auto-cloze-active .medical-prose blockquote strong {
+  background-color: #334155;
+  border-color: #94a3b8;
+}
+
+/* Revealed state for BOTH Custom Cloze and Auto-Cloze */
+.hmu-custom-cloze.hmu-cloze-revealed,
+.hmu-auto-cloze-active .medical-prose strong.hmu-cloze-revealed {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+  color: inherit !important;
+  border: 1px solid rgba(16, 185, 129, 0.45) !important;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.dark .hmu-custom-cloze.hmu-cloze-revealed,
+.dark .hmu-auto-cloze-active .medical-prose strong.hmu-cloze-revealed {
+  background-color: rgba(16, 185, 129, 0.24) !important;
+  border-color: rgba(52, 211, 153, 0.5) !important;
+}
+
+.medical-prose h1 {
+  font-family: var(--font-serif);
+  font-size: 1.65rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.24;
+  margin-top: 0.15rem;
+  margin-bottom: 1.15rem;
+  color: var(--text-primary);
+}
+
+@media (min-width: 640px) {
+  .medical-prose h1 {
+    font-size: 1.9rem;
+  }
+}
+
+.medical-prose h2 {
+  font-family: var(--font-serif);
+  font-size: 1.32rem;
+  font-weight: 700;
+  letter-spacing: -0.016em;
+  line-height: 1.32;
+  margin-top: 2.15rem;
+  margin-bottom: 0.85rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1.5px solid var(--border-hairline);
+  color: var(--text-primary);
+  scroll-margin-top: 5.5rem;
+}
+
+.medical-prose h3 {
+  font-family: var(--font-sans);
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.45;
+  margin-top: 1.5rem;
+  margin-bottom: 0.55rem;
+  color: var(--accent-primary);
+  scroll-margin-top: 5.5rem;
+}
+
+.medical-prose p {
+  margin-bottom: 1.15rem;
+}
+
+.medical-prose ul,
+.medical-prose ol {
+  margin-bottom: 1.1rem;
+  padding-left: 1.4rem;
+}
+
+.medical-prose ul {
+  list-style-type: disc;
+}
+
+.medical-prose ol {
+  list-style-type: decimal;
+}
+
+.medical-prose li {
+  margin-bottom: 0.45rem;
+}
+
+.medical-prose li > ul,
+.medical-prose li > ol {
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.medical-prose strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.medical-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.75rem 0;
+}
+
+.medical-prose :not(pre) > code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.86em;
+  padding: 0.14rem 0.38rem;
+  border-radius: 0.375rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.medical-prose pre code {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  color: inherit !important;
+}
+
+/* Hide student-protected study content when printing / saving as PDF */
+@media print {
+  .hmu-protected-content {
+    display: none !important;
+  }
+}
+
+/* KaTeX Medical Formula Typography — crisp Vietnamese diacritics & zero mobile overflow */
+.katex {
+  font-size: 1.02em;
+  line-height: 1.5;
+  color: inherit;
+}
+
+.katex .mtext,
+.katex .text,
+.katex .mathrm {
+  font-family: var(--font-reading), var(--font-sans), sans-serif !important;
+}
+
+.katex-display {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0.9rem 0;
+  padding: 0.65rem 0.85rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 0.75rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--hmu-blue);
+  -webkit-overflow-scrolling: touch;
+}
+
+.katex-display > .katex {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.medical-prose .katex-html {
+  max-width: 100%;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 61, 130, 0.22);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 61, 130, 0.42);
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+}

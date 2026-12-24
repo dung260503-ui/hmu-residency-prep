@@ -1,0 +1,3149 @@
+'use client';
+
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import type {
+  AiTutorContext,
+  AnkiRating,
+  CoreCatalogMeta,
+  CoreCatalogSnapshot,
+  ExamSession,
+  FullBackupPayload,
+  GuideHighlightState,
+  LeaderboardEntry,
+  Lesson,
+  LessonChecklist,
+  LessonStatus,
+  PaymentOrder,
+  Question,
+  QuestionReport,
+  SecurityLogEntry,
+  SubscriptionPlan,
+  UserDevice,
+  UserQuestionProgress,
+  UserSettings,
+} from '@/types';
+import { SEED_LESSONS, SEED_LESSONS_META, SEED_QUESTIONS } from '@/data/seed_lessons';
+import { BENCHMARK_LECTURES_BY_STT } from '@/data/benchmark_lectures';
+import { calculateNextProgress, rateCardAnki } from '@/lib/spacedRepetition';
+import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
+import {
+  DEFAULT_GLOBAL_MASTER_PROMPT,
+  GLOBAL_MASTER_PROMPT_VERSION,
+  PLAN_CONFIGS,
+  SEED_LEADERBOARD,
+  computeShortHash,
+} from '@/lib/saasConfig';
+import { generateId } from '@/lib/utils';
+import { decodeReportRowFromCloud, encodeReportReasonForCloud } from '@/lib/reportCodec';
+import {
+  buildCoreCatalogSnapshot,
+  extractCoreMeta,
+  fetchLatestCoreCatalog,
+  publishCoreCatalogToCloud,
+  readLocalCoreSnapshot,
+} from '@/lib/coreCatalog';
+
+const SEED_QUESTION_ID_SET = new Set(SEED_QUESTIONS.map((q) => q.id));
+
+const STORAGE_KEYS = {
+  LESSONS: 'hmu_prep_lessons_v1',
+  QUESTIONS: 'hmu_prep_questions_v1',
+  PROGRESS: 'hmu_prep_progress_v1',
+  EXAMS: 'hmu_prep_exams_v1',
+  SETTINGS: 'hmu_prep_settings_v1',
+  GEMINI_KEY: 'hmu_prep_gemini_key_v1',
+  THEME: 'hmu_prep_theme_v1',
+  ACTIVITY: 'hmu_prep_activity_v1',
+  REPORTS: 'hmu_prep_reports_v1',
+  DEVICE_ID: 'hmu_prep_device_id_v2',
+  DEVICES: 'hmu_prep_devices_v2',
+  ORDERS: 'hmu_prep_orders_v2',
+  SEC_LOGS: 'hmu_prep_seclogs_v2',
+  LEADERBOARD: 'hmu_prep_leaderboard_v2',
+  LAST_UID: 'hmu_prep_last_uid_v2',
+};
+
+import {
+  DEFAULT_QUIZ_MODEL,
+  DEFAULT_THEORY_MODEL,
+  normalizeActiveGeminiModel,
+} from '@/lib/geminiModels';
+
+function normalizeGeminiModel(model?: string | null): string {
+  return normalizeActiveGeminiModel(model, DEFAULT_QUIZ_MODEL);
+}
+
+function normalizeTheoryModel(model?: string | null): string {
+  return normalizeActiveGeminiModel(model, DEFAULT_THEORY_MODEL);
+}
+
+const DEFAULT_PROMPT_HASH = computeShortHash(DEFAULT_GLOBAL_MASTER_PROMPT);
+const LEGACY_V2_PROMPT_PREFIX = 'Biên soạn tài liệu ôn thi Bác sĩ Nội trú Đại học Y Hà Nội (HMU) trình độ học thuật cao';
+const LEGACY_SEED_001_PREFIX = '# Xương Khớp Chi Trên (M01.01';
+
+function currentMonthKey(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function todayKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function detectDeviceName(): string {
+  if (typeof navigator === 'undefined') return 'Trình duyệt Web';
+  const ua = navigator.userAgent || '';
+  const os = /iPhone/i.test(ua)
+    ? 'iPhone'
+    : /iPad/i.test(ua)
+      ? 'iPad'
+      : /Android/i.test(ua)
+        ? 'Android'
+        : /Mac OS X/i.test(ua)
+          ? 'Mac'
+          : /Windows/i.test(ua)
+            ? 'Windows'
+            : 'Linux';
+  const browser = /Edg/i.test(ua)
+    ? 'Edge'
+    : /Chrome|CriOS/i.test(ua)
+      ? 'Chrome'
+      : /Safari/i.test(ua)
+        ? 'Safari'
+        : /Firefox/i.test(ua)
+          ? 'Firefox'
+          : 'Browser';
+  return `${os} ${browser}`;
+}
+
+function getOrCreateDeviceId(): string {
+  if (typeof window === 'undefined') return 'dev-ssr';
+  try {
+    const existing = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
+    if (existing) return existing;
+    const created = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(STORAGE_KEYS.DEVICE_ID, created);
+    return created;
+  } catch {
+    return `dev-${Date.now().toString(36)}`;
+  }
+}
+
+const OWNER_ADMIN_EMAILS = new Set(['dung260503@gmail.com']);
+
+function isOwnerEmail(email?: string | null): boolean {
+  return Boolean(email && OWNER_ADMIN_EMAILS.has(email.toLowerCase().trim()));
+}
+
+const DEFAULT_CHECKLIST: LessonChecklist = {
+  theory: false,
+  mcq: false,
+  tf: false,
+  cases: false,
+};
+
+const DEFAULT_SETTINGS: UserSettings = {
+  exam_date: '2027-08-15',
+  daily_goal: 40,
+  gemini_model: DEFAULT_QUIZ_MODEL,
+  theory_model: DEFAULT_THEORY_MODEL,
+  role: 'admin',
+  plan: 'ultra',
+  global_master_prompt: DEFAULT_GLOBAL_MASTER_PROMPT,
+  global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
+  auto_sync_enabled: true,
+  study_plan: {
+    track: 'bsnt2026',
+    daily_lessons: 3,
+    auto_pace: true,
+  },
+  ai_used_this_month: 0,
+  ai_quota_month: currentMonthKey(),
+  display_name: 'BSNT Ứng viên',
+  school_cohort: 'ĐH Y Hà Nội · Y6',
+  avatar_url: '',
+  bg_preset: 'hmu-clean',
+  bg_image_url: '',
+  bg_opacity: 88,
+};
+
+export type SyncState = 'local' | 'syncing' | 'synced' | 'offline' | 'error';
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone: 'success' | 'info' | 'error';
+}
+
+// Separate lightweight Toast Context so popping/closing toasts NEVER re-renders 321 catalog rows!
+const ToastContext = createContext<ToastItem[]>([]);
+export function useToasts() {
+  return useContext(ToastContext);
+}
+
+interface AppContextValue {
+  // Data
+  lessons: Lesson[];
+  questions: Question[];
+  progress: Record<string, UserQuestionProgress>;
+  examSessions: ExamSession[];
+  settings: UserSettings;
+  studyActivity: Record<string, number>;
+  questionReports: QuestionReport[];
+  hydrated: boolean;
+
+  // SaaS 4-Tier Roles, Quota & Access
+  isAdmin: boolean;
+  plan: SubscriptionPlan;
+  isPro: boolean; // true for plus / pro / ultra / admin (all 321 lessons unlocked)
+  canUseNotebookLmSources: boolean;
+  aiQuotaLimit: number; // -1 = unlimited
+  aiQuotaUsed: number;
+  aiQuotaRemaining: number; // Infinity when unlimited
+  consumeAiQuota: () => boolean;
+  isLessonUnlocked: (stt: string) => boolean;
+
+  // Security, Devices, Orders & Leaderboard
+  currentDeviceId: string;
+  devices: UserDevice[];
+  deviceLimitBlocked: boolean;
+  removeDevice: (deviceId: string) => Promise<{ error?: string }>;
+  paymentOrders: PaymentOrder[];
+  createPaymentOrder: (plan: Exclude<SubscriptionPlan, 'free'>, months: 3 | 6 | 12) => Promise<PaymentOrder>;
+  confirmOrderPaidLocally: (orderCode: string) => Promise<void>;
+  securityLogs: SecurityLogEntry[];
+  logSecurityEvent: (type: SecurityLogEntry['event_type'], detail: string) => void;
+  leaderboard: LeaderboardEntry[];
+  submitLeaderboardScore: (entry: Omit<LeaderboardEntry, 'id' | 'created_at'>) => Promise<void>;
+
+  // Derived helpers
+  lessonMap: Map<string, Lesson>;
+  questionCountByLesson: Map<string, { total: number; mcq: number; tf: number; cases: number }>;
+
+  // Auth & Cloud Sync 24/7
+  supabaseConfigured: boolean;
+  user: User | null;
+  syncState: SyncState;
+  syncError: string | null;
+  lastSyncedAt: string | null;
+  signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
+  signUpWithEmail: (email: string, password: string) => Promise<{ error?: string; message?: string }>;
+  signInWithGoogle: () => Promise<{ error?: string }>;
+  signOut: () => Promise<void>;
+  forceCloudSync: () => Promise<void>;
+
+  // Lesson actions
+  updateLessonPatch: (stt: string, patch: Partial<Lesson>) => Promise<void>;
+  updateLessonTheory: (stt: string, theory_markdown: string) => Promise<void>;
+  updateLessonNotes: (stt: string, user_notes: string) => Promise<void>;
+  updateLessonStatus: (stt: string, status: LessonStatus) => Promise<void>;
+  incrementTheoryReadCount: (stt: string) => Promise<void>;
+  incrementMcqCompletedCount: (stt: string) => Promise<void>;
+  incrementCaseCompletedCount: (stt: string) => Promise<void>;
+  toggleLessonUncertain: (stt: string) => Promise<void>;
+  toggleLessonChecklist: (stt: string, key: keyof LessonChecklist) => Promise<void>;
+  addCustomLesson: (input: {
+    title: string;
+    moduleCode: string;
+    customModuleName?: string;
+    customPrompt?: string;
+  }) => Promise<Lesson>;
+  deleteCustomLesson: (stt: string) => Promise<void>;
+
+  // Question & progress actions
+  upsertQuestions: (newQuestions: Question[]) => Promise<void>;
+  deleteQuestion: (questionId: string) => Promise<void>;
+  recordAnswer: (questionId: string, lessonStt: string, isCorrect: boolean) => Promise<UserQuestionProgress>;
+  rateAnkiCard: (questionId: string, rating: AnkiRating) => Promise<UserQuestionProgress | null>;
+  toggleBookmark: (questionId: string, lessonStt: string) => Promise<void>;
+  saveExamSession: (session: ExamSession) => Promise<void>;
+  submitQuestionReport: (
+    questionId: string,
+    lessonStt: string,
+    reason: string,
+    meta?: Partial<QuestionReport>
+  ) => Promise<QuestionReport>;
+  updateQuestionReport: (reportId: string, patch: Partial<QuestionReport>) => Promise<void>;
+  applyReportFix: (
+    reportId: string,
+    overrideQuestion?: Question | null,
+    overrideRule?: string
+  ) => Promise<boolean>;
+  resolveQuestionReport: (reportId: string) => Promise<void>;
+  addAiFeedbackRule: (rule: string) => Promise<void>;
+  removeAiFeedbackRule: (index: number) => Promise<void>;
+  // Immutable Admin Core Master Catalog
+  coreCatalogMeta: CoreCatalogMeta | null;
+  publishingCore: boolean;
+  publishCoreCatalog: (silent?: boolean) => Promise<{ ok: boolean; error?: string }>;
+  isCoreQuestion: (questionId: string) => boolean;
+
+  // Settings & Backup
+  updateSettings: (patch: Partial<UserSettings>) => Promise<void>;
+  geminiApiKey: string;
+  setGeminiApiKey: (key: string) => void;
+  exportFullBackup: () => FullBackupPayload;
+  restoreFullBackup: (backup: FullBackupPayload) => Promise<void>;
+
+  // Theme, Zen Mode, Guide & Global Modals
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
+  zenMode: boolean;
+  setZenMode: (open: boolean) => void;
+  labValuesOpen: boolean;
+  setLabValuesOpen: (open: boolean) => void;
+  upgradeModalOpen: boolean;
+  setUpgradeModalOpen: (open: boolean) => void;
+  guideOpen: boolean;
+  setGuideOpen: (open: boolean) => void;
+  guideHighlight: GuideHighlightState | null;
+  triggerGuideHighlight: (targetId: string, label: string) => void;
+  clearGuideHighlight: () => void;
+
+  // AI Tutor Drawer
+  tutorOpen: boolean;
+  tutorContext: AiTutorContext | null;
+  openAiTutor: (ctx?: AiTutorContext) => void;
+  closeAiTutor: () => void;
+
+  // Toast
+  showToast: (message: string, tone?: 'success' | 'info' | 'error') => void;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+function normalizeLesson(
+  raw: Partial<Lesson>,
+  meta: { stt: string; lesson_code: string; block_code: string; title: string },
+  seedFallback?: Lesson
+): Lesson {
+  const benchmark = BENCHMARK_LECTURES_BY_STT[meta.stt];
+  const rawTheory = typeof raw.theory_markdown === 'string' ? raw.theory_markdown : '';
+  const isLegacyShort001 =
+    meta.stt === '001' && rawTheory.trim().startsWith(LEGACY_SEED_001_PREFIX);
+  const shouldUseBenchmark = Boolean(benchmark) && (!rawTheory.trim() || isLegacyShort001);
+
+  const finalTheory = shouldUseBenchmark
+    ? benchmark
+    : rawTheory || seedFallback?.theory_markdown || '';
+
+  const finalPromptHash =
+    typeof raw.last_generated_prompt_hash === 'string' && raw.last_generated_prompt_hash
+      ? raw.last_generated_prompt_hash
+      : shouldUseBenchmark
+        ? DEFAULT_PROMPT_HASH
+        : undefined;
+
+  return {
+    stt: meta.stt,
+    lesson_code: meta.lesson_code,
+    block_code: meta.block_code,
+    title: meta.title,
+    theory_markdown: finalTheory,
+    user_notes: raw.user_notes ?? seedFallback?.user_notes ?? '',
+    status: (raw.status as LessonStatus) ?? seedFallback?.status ?? 'not_started',
+    sources: Array.isArray(raw.sources) ? raw.sources : [],
+    custom_prompt: typeof raw.custom_prompt === 'string' ? raw.custom_prompt : '',
+    use_custom_prompt: Boolean(raw.use_custom_prompt),
+    theory_docs: Array.isArray(raw.theory_docs) ? raw.theory_docs : [],
+    clinical_pearls: typeof raw.clinical_pearls === 'string' ? raw.clinical_pearls : seedFallback?.clinical_pearls ?? '',
+    theory_read_count: typeof raw.theory_read_count === 'number' ? raw.theory_read_count : 0,
+    mcq_completed_count: typeof raw.mcq_completed_count === 'number' ? raw.mcq_completed_count : 0,
+    case_completed_count: typeof raw.case_completed_count === 'number' ? raw.case_completed_count : 0,
+    is_uncertain: Boolean(raw.is_uncertain),
+    checklist:
+      raw.checklist && typeof raw.checklist === 'object'
+        ? { ...DEFAULT_CHECKLIST, ...raw.checklist }
+        : { ...DEFAULT_CHECKLIST },
+    is_custom: Boolean(raw.is_custom) || parseInt(meta.stt, 10) > 321,
+    custom_module_name: typeof raw.custom_module_name === 'string' ? raw.custom_module_name : undefined,
+    last_generated_prompt_hash: finalPromptHash,
+    last_generated_sources_sig:
+      typeof raw.last_generated_sources_sig === 'string' ? raw.last_generated_sources_sig : undefined,
+    updated_at: raw.updated_at,
+  };
+}
+
+const SEED_BY_STT = new Map(SEED_LESSONS.map((l) => [l.stt, l]));
+const OFFICIAL_STT_SET = new Set(SEED_LESSONS_META.map((m) => m.stt));
+
+function mergeWithSeedLessons(stored: Lesson[] | null | undefined): Lesson[] {
+  if (!stored || !Array.isArray(stored) || stored.length === 0) {
+    return SEED_LESSONS.map((s) => normalizeLesson(s, s, s));
+  }
+  const byStt = new Map(stored.map((l) => [l.stt, l]));
+  const official = SEED_LESSONS_META.map((meta) => {
+    const existing = byStt.get(meta.stt);
+    const seed = SEED_BY_STT.get(meta.stt);
+    return normalizeLesson(existing || seed || {}, meta, seed);
+  });
+
+  // Preserve custom user-added lessons (STT 322+)
+  const custom = stored
+    .filter((l) => !OFFICIAL_STT_SET.has(l.stt) && (l.is_custom || parseInt(l.stt, 10) > 321))
+    .sort((a, b) => parseInt(a.stt, 10) - parseInt(b.stt, 10))
+    .map((l) =>
+      normalizeLesson(
+        { ...l, is_custom: true },
+        {
+          stt: l.stt,
+          lesson_code: l.lesson_code || `MC.${l.stt}`,
+          block_code: l.block_code || '',
+          title: l.title || `Bài tự thêm ${l.stt}`,
+        }
+      )
+    );
+
+  return [...official, ...custom];
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return err.code === '42703' || err.code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache');
+}
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const [lessons, setLessons] = useState<Lesson[]>(() =>
+    SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }))
+  );
+  const [questions, setQuestions] = useState<Question[]>(() =>
+    SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }))
+  );
+  const [progress, setProgress] = useState<Record<string, UserQuestionProgress>>({});
+  const [examSessions, setExamSessions] = useState<ExamSession[]>([]);
+  const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
+  const [studyActivity, setStudyActivity] = useState<Record<string, number>>({});
+  const [questionReports, setQuestionReports] = useState<QuestionReport[]>([]);
+  const reportsRef = useRef<QuestionReport[]>(questionReports);
+  reportsRef.current = questionReports;
+  const [geminiApiKey, setGeminiApiKeyState] = useState<string>('');
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [hydrated, setHydrated] = useState(false);
+
+  // Commercial / Security / Core Master Catalog state
+  const [currentDeviceId, setCurrentDeviceId] = useState<string>('dev-init');
+  const [devices, setDevices] = useState<UserDevice[]>([]);
+  const [deviceLimitBlocked, setDeviceLimitBlocked] = useState(false);
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
+  const [securityLogs, setSecurityLogs] = useState<SecurityLogEntry[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(SEED_LEADERBOARD);
+  const [coreCatalogMeta, setCoreCatalogMeta] = useState<CoreCatalogMeta | null>(null);
+  const [publishingCore, setPublishingCore] = useState(false);
+
+  // Auth & Sync state
+  const [user, setUser] = useState<User | null>(null);
+  const [syncState, setSyncState] = useState<SyncState>('local');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  // UI overlays
+  const [zenMode, setZenMode] = useState(false);
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorContext, setTutorContext] = useState<AiTutorContext | null>(null);
+  const [labValuesOpen, setLabValuesOpen] = useState(false);
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideHighlight, setGuideHighlight] = useState<GuideHighlightState | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Live Refs so async Cloud writes NEVER suffer React 19 state-updater batching races!
+  const userRef = useRef<User | null>(null);
+  const lessonsRef = useRef<Lesson[]>(lessons);
+  const questionsRef = useRef<Question[]>(questions);
+  const progressRef = useRef<Record<string, UserQuestionProgress>>(progress);
+  const settingsRef = useRef<UserSettings>(settings);
+  const activityRef = useRef<Record<string, number>>(studyActivity);
+  const activeSessionIdRef = useRef<string>('');
+  const coreQuestionIdsRef = useRef<Set<string>>(new Set(SEED_QUESTION_ID_SET));
+  const isAdminRef = useRef<boolean>(true);
+
+  useEffect(() => { userRef.current = user; }, [user]);
+  useEffect(() => { lessonsRef.current = lessons; }, [lessons]);
+  useEffect(() => { questionsRef.current = questions; }, [questions]);
+  useEffect(() => { progressRef.current = progress; }, [progress]);
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
+  useEffect(() => { activityRef.current = studyActivity; }, [studyActivity]);
+
+  const showToast = useCallback((message: string, tone: 'success' | 'info' | 'error' = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  const triggerGuideHighlight = useCallback((targetId: string, label: string) => {
+    setGuideHighlight({ targetId, label, expiresAt: Date.now() + 9000 });
+    setTimeout(() => {
+      const el =
+        document.getElementById(targetId) ||
+        document.querySelector(`[data-guide-target="${targetId}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 280);
+  }, []);
+
+  const clearGuideHighlight = useCallback(() => {
+    setGuideHighlight(null);
+  }, []);
+
+  useEffect(() => {
+    if (!guideHighlight) return;
+    const ms = Math.max(500, guideHighlight.expiresAt - Date.now());
+    const t = setTimeout(() => setGuideHighlight(null), ms);
+    return () => clearTimeout(t);
+  }, [guideHighlight]);
+
+  const bumpTodayActivity = useCallback((delta = 1) => {
+    const key = todayKey();
+    const nextCount = (activityRef.current[key] || 0) + delta;
+    const nextMap = { ...activityRef.current, [key]: nextCount };
+    activityRef.current = nextMap;
+    setStudyActivity(nextMap);
+
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+      client
+        .from('study_logs')
+        .upsert(
+          {
+            user_id: activeUser.id,
+            study_date: key,
+            activity_count: nextCount,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id,study_date' }
+        )
+        .then(() => {});
+    }
+  }, []);
+
+  const logSecurityEvent = useCallback(
+    (event_type: SecurityLogEntry['event_type'], detail: string) => {
+      const entry: SecurityLogEntry = {
+        id: generateId('sec'),
+        user_email: userRef.current?.email || 'local-user',
+        event_type,
+        detail,
+        created_at: new Date().toISOString(),
+      };
+      setSecurityLogs((prev) => [entry, ...prev].slice(0, 80));
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+        client
+          .from('security_logs')
+          .insert({
+            id: entry.id,
+            user_id: activeUser.id,
+            user_email: entry.user_email,
+            event_type: entry.event_type,
+            detail: entry.detail,
+          })
+          .then(() => {});
+      }
+    },
+    []
+  );
+
+  // 1. Hydrate from localStorage + register Service Worker
+  useEffect(() => {
+    try {
+      const devId = getOrCreateDeviceId();
+      setCurrentDeviceId(devId);
+
+      const rawLessons = localStorage.getItem(STORAGE_KEYS.LESSONS);
+      if (rawLessons) {
+        const merged = mergeWithSeedLessons(JSON.parse(rawLessons));
+        lessonsRef.current = merged;
+        setLessons(merged);
+      }
+
+      const rawQuestions = localStorage.getItem(STORAGE_KEYS.QUESTIONS);
+      if (rawQuestions) {
+        const parsedQ = JSON.parse(rawQuestions);
+        if (Array.isArray(parsedQ) && parsedQ.length > 0) {
+          const seedById = new Map(SEED_QUESTIONS.map((sq) => [sq.id, sq]));
+          const existingIds = new Set<string>();
+          const refreshed = (parsedQ as Question[]).map((q) => {
+            existingIds.add(q.id);
+            return seedById.get(q.id) ?? q;
+          });
+          const missingSeeds = SEED_QUESTIONS.filter((sq) => !existingIds.has(sq.id));
+          setQuestions([...missingSeeds, ...refreshed]);
+        }
+      }
+
+      const rawProgress = localStorage.getItem(STORAGE_KEYS.PROGRESS);
+      if (rawProgress) {
+        const parsedP = JSON.parse(rawProgress);
+        progressRef.current = parsedP;
+        setProgress(parsedP);
+      }
+
+      const rawExams = localStorage.getItem(STORAGE_KEYS.EXAMS);
+      if (rawExams) setExamSessions(JSON.parse(rawExams));
+
+      const rawSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+      if (rawSettings) {
+        const parsedSettings = JSON.parse(rawSettings);
+        const curMonth = currentMonthKey();
+        const resetQuota = parsedSettings?.ai_quota_month !== curMonth;
+        const savedPrompt =
+          typeof parsedSettings?.global_master_prompt === 'string'
+            ? parsedSettings.global_master_prompt.trim()
+            : '';
+        const shouldUpgradePrompt =
+          !savedPrompt ||
+          (parsedSettings?.global_master_prompt_version !== GLOBAL_MASTER_PROMPT_VERSION &&
+            savedPrompt.startsWith(LEGACY_V2_PROMPT_PREFIX));
+
+        const normalized: UserSettings = {
+          ...DEFAULT_SETTINGS,
+          ...parsedSettings,
+          gemini_model: normalizeGeminiModel(parsedSettings?.gemini_model),
+          theory_model: normalizeTheoryModel(parsedSettings?.theory_model),
+          global_master_prompt: shouldUpgradePrompt ? DEFAULT_GLOBAL_MASTER_PROMPT : savedPrompt,
+          global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
+          auto_sync_enabled: parsedSettings?.auto_sync_enabled !== false,
+          study_plan: {
+            ...DEFAULT_SETTINGS.study_plan!,
+            ...(parsedSettings?.study_plan || {}),
+          },
+          ai_quota_month: curMonth,
+          ai_used_this_month: resetQuota ? 0 : Number(parsedSettings?.ai_used_this_month || 0),
+        };
+        settingsRef.current = normalized;
+        setSettings(normalized);
+      }
+
+      const rawActivity = localStorage.getItem(STORAGE_KEYS.ACTIVITY);
+      if (rawActivity) {
+        const parsedA = JSON.parse(rawActivity);
+        activityRef.current = parsedA;
+        setStudyActivity(parsedA);
+      }
+
+      const rawReports = localStorage.getItem(STORAGE_KEYS.REPORTS);
+      if (rawReports) setQuestionReports(JSON.parse(rawReports));
+
+      const rawDevices = localStorage.getItem(STORAGE_KEYS.DEVICES);
+      if (rawDevices) {
+        setDevices(JSON.parse(rawDevices));
+      } else {
+        setDevices([
+          {
+            device_id: devId,
+            device_name: detectDeviceName(),
+            last_seen_at: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+            is_current: true,
+          },
+        ]);
+      }
+
+      const rawOrders = localStorage.getItem(STORAGE_KEYS.ORDERS);
+      if (rawOrders) setPaymentOrders(JSON.parse(rawOrders));
+
+      const rawSec = localStorage.getItem(STORAGE_KEYS.SEC_LOGS);
+      if (rawSec) setSecurityLogs(JSON.parse(rawSec));
+
+      const rawLb = localStorage.getItem(STORAGE_KEYS.LEADERBOARD);
+      if (rawLb) {
+        const parsedLb = JSON.parse(rawLb);
+        if (Array.isArray(parsedLb) && parsedLb.length > 0) setLeaderboard(parsedLb);
+      }
+
+      const rawKey = localStorage.getItem(STORAGE_KEYS.GEMINI_KEY);
+      if (rawKey) {
+        const cleanKey = rawKey.replace(/[^\x20-\x7E]/g, '').trim();
+        setGeminiApiKeyState(cleanKey);
+        if (cleanKey !== rawKey) {
+          localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, cleanKey);
+        }
+      }
+
+      const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) as 'light' | 'dark' | null;
+      const prefersDark =
+        typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const initialTheme = savedTheme || (prefersDark ? 'dark' : 'light');
+      setTheme(initialTheme);
+      document.documentElement.classList.toggle('dark', initialTheme === 'dark');
+    } catch {
+      // Fall back safely
+    } finally {
+      setHydrated(true);
+    }
+
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }, []);
+
+  // Debounced localStorage persistence (prevents main-thread lag on rapid clicks/typing!)
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons)); } catch {}
+    }, 450);
+    return () => clearTimeout(t);
+  }, [lessons, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(questions)); } catch {}
+    }, 350);
+    return () => clearTimeout(t);
+  }, [questions, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(progress)); } catch {}
+    }, 300);
+    return () => clearTimeout(t);
+  }, [progress, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.EXAMS, JSON.stringify(examSessions)); } catch {}
+    }, 350);
+    return () => clearTimeout(t);
+  }, [examSessions, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings)); } catch {}
+    }, 250);
+    return () => clearTimeout(t);
+  }, [settings, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEYS.ACTIVITY, JSON.stringify(studyActivity)); } catch {}
+    }, 350);
+    return () => clearTimeout(t);
+  }, [studyActivity, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try { localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(questionReports)); } catch {}
+  }, [questionReports, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try { localStorage.setItem(STORAGE_KEYS.DEVICES, JSON.stringify(devices)); } catch {}
+  }, [devices, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try { localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(paymentOrders)); } catch {}
+  }, [paymentOrders, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try { localStorage.setItem(STORAGE_KEYS.SEC_LOGS, JSON.stringify(securityLogs)); } catch {}
+  }, [securityLogs, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try { localStorage.setItem(STORAGE_KEYS.LEADERBOARD, JSON.stringify(leaderboard)); } catch {}
+  }, [leaderboard, hydrated]);
+
+  // Helper: serialize a Lesson for Supabase upsert (full v2.0 payload + safe v1 fallback)
+  const buildLessonCloudRow = (userId: string, l: Lesson, includeV2: boolean) => {
+    const base = {
+      user_id: userId,
+      stt: l.stt,
+      lesson_code: l.lesson_code,
+      block_code: l.block_code,
+      title: l.title,
+      theory_markdown: l.theory_markdown,
+      user_notes: l.user_notes,
+      status: l.status,
+      updated_at: l.updated_at || new Date().toISOString(),
+    };
+    if (!includeV2) return base;
+    return {
+      ...base,
+      sources: l.sources ?? [],
+      custom_prompt: l.custom_prompt ?? '',
+      use_custom_prompt: Boolean(l.use_custom_prompt),
+      theory_docs: l.theory_docs ?? [],
+      clinical_pearls: l.clinical_pearls ?? '',
+      theory_read_count: l.theory_read_count ?? 0,
+      mcq_completed_count: l.mcq_completed_count ?? 0,
+      case_completed_count: l.case_completed_count ?? 0,
+      is_uncertain: Boolean(l.is_uncertain),
+      checklist: l.checklist ?? DEFAULT_CHECKLIST,
+    };
+  };
+
+  const syncLessonToCloud = useCallback(async (updated: Lesson) => {
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) return;
+    setSyncState('syncing');
+    let res = await client
+      .from('lessons')
+      .upsert(buildLessonCloudRow(activeUser.id, updated, true), { onConflict: 'user_id,stt' });
+
+    if (res.error && isMissingColumnError(res.error)) {
+      res = await client
+        .from('lessons')
+        .upsert(buildLessonCloudRow(activeUser.id, updated, false), { onConflict: 'user_id,stt' });
+    }
+
+    if (res.error) {
+      console.error('Lesson cloud sync error:', res.error);
+      setSyncState('error');
+    } else {
+      setSyncState('synced');
+      setLastSyncedAt(new Date().toISOString());
+    }
+  }, []);
+
+  // Register device & single-session ID in Supabase (Admin has UNLIMITED devices & NEVER gets kicked!)
+  const registerDeviceAndSession = useCallback(async (activeUser: User) => {
+    const client = getSupabaseClient();
+    if (!client) return;
+    const devId = getOrCreateDeviceId();
+    const devName = detectDeviceName();
+    const mySessionId = generateId('sess');
+    activeSessionIdRef.current = mySessionId;
+    const isAdminAccount = isOwnerEmail(activeUser.email);
+
+    try {
+      const { data: existingDevices, error: devErr } = await client
+        .from('user_devices')
+        .select('*')
+        .eq('user_id', activeUser.id)
+        .order('last_seen_at', { ascending: false });
+
+      if (!devErr && Array.isArray(existingDevices)) {
+        const alreadyRegistered = existingDevices.some((d) => d.device_id === devId);
+        // Only enforce 2-device limit on non-admin student accounts!
+        if (!isAdminAccount && !alreadyRegistered && existingDevices.length >= 2) {
+          setDevices(
+            existingDevices.map((d) => ({
+              device_id: d.device_id,
+              device_name: d.device_name,
+              last_seen_at: d.last_seen_at,
+              created_at: d.created_at,
+              is_current: d.device_id === devId,
+            }))
+          );
+          setDeviceLimitBlocked(true);
+          logSecurityEvent('DEVICE_LIMIT', `Thiết bị thứ 3 (${devName}) cố đăng nhập vượt giới hạn 2 thiết bị.`);
+          return;
+        }
+        setDeviceLimitBlocked(false);
+        await client.from('user_devices').upsert(
+          {
+            user_id: activeUser.id,
+            device_id: devId,
+            device_name: devName,
+            last_seen_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id,device_id' }
+        );
+
+        const refreshed = existingDevices.filter((d) => d.device_id !== devId);
+        setDevices([
+          {
+            device_id: devId,
+            device_name: devName,
+            last_seen_at: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+            is_current: true,
+          },
+          ...refreshed.map((d) => ({
+            device_id: d.device_id,
+            device_name: d.device_name,
+            last_seen_at: d.last_seen_at,
+            created_at: d.created_at,
+            is_current: false,
+          })),
+        ]);
+      }
+
+      // Read server-authoritative subscription plan (NEVER trust client localStorage plan!)
+      if (!isAdminAccount) {
+        const { data: subRow } = await client
+          .from('user_subscriptions')
+          .select('plan, expires_at, ai_used_this_month')
+          .eq('user_id', activeUser.id)
+          .maybeSingle();
+
+        const serverPlanRaw = (subRow?.plan as SubscriptionPlan | undefined) || 'free';
+        const isExpired = subRow?.expires_at
+          ? new Date(subRow.expires_at).getTime() < Date.now()
+          : false;
+        const authoritativePlan: SubscriptionPlan = isExpired ? 'free' : serverPlanRaw;
+
+        if (settingsRef.current.plan !== authoritativePlan) {
+          const synced = {
+            ...settingsRef.current,
+            plan: authoritativePlan,
+            role: 'student' as const,
+            ai_used_this_month:
+              typeof subRow?.ai_used_this_month === 'number'
+                ? subRow.ai_used_this_month
+                : settingsRef.current.ai_used_this_month,
+          };
+          settingsRef.current = synced;
+          setSettings(synced);
+        }
+
+        // Update only active_session_id (protected by DB trigger so students can never alter plan)
+        if (subRow) {
+          await client
+            .from('user_subscriptions')
+            .update({
+              active_session_id: mySessionId,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('user_id', activeUser.id);
+        } else {
+          await client.from('user_subscriptions').insert({
+            user_id: activeUser.id,
+            email: activeUser.email || '',
+            plan: 'free',
+            active_session_id: mySessionId,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      }
+    } catch {
+      // Optional v2.0 tables may not exist yet before SQL migration is run
+    }
+  }, [logSecurityEvent]);
+
+  // 2. Zero-Loss Smart Merge (Admin) & Immutable Core Master Inheritance + Strict Isolation (Students)
+  const pullOrSeedCloudData = useCallback(
+    async (activeUser: User) => {
+      const client = getSupabaseClient();
+      if (!client) return;
+      if (settingsRef.current.auto_sync_enabled === false) {
+        setSyncState('offline');
+        return;
+      }
+      setSyncState('syncing');
+      setSyncError(null);
+
+      const isOwnerAccount = isOwnerEmail(activeUser.email);
+      let prevUid = '';
+      try {
+        prevUid = localStorage.getItem(STORAGE_KEYS.LAST_UID) || '';
+        localStorage.setItem(STORAGE_KEYS.LAST_UID, activeUser.id);
+      } catch {}
+      const switchedAccount = Boolean(prevUid && prevUid !== activeUser.id);
+
+      // STRICT ACCOUNT ISOLATION: Switching Gmail on the same device NEVER leaks User A's state into User B!
+      if (switchedAccount) {
+        const freshLessons = SEED_LESSONS.map((s) => ({
+          ...normalizeLesson(s, s, s),
+          is_core: true,
+          core_locked: !isOwnerAccount,
+        }));
+        const freshQuestions = SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
+        const freshSettings: UserSettings = {
+          ...DEFAULT_SETTINGS,
+          role: isOwnerAccount ? 'admin' : 'student',
+          plan: isOwnerAccount ? 'ultra' : 'free',
+          ai_feedback_rules: [],
+        };
+        lessonsRef.current = freshLessons;
+        questionsRef.current = freshQuestions;
+        progressRef.current = {};
+        activityRef.current = {};
+        settingsRef.current = freshSettings;
+        reportsRef.current = [];
+        setLessons(freshLessons);
+        setQuestions(freshQuestions);
+        setProgress({});
+        setExamSessions([]);
+        setStudyActivity({});
+        setQuestionReports([]);
+        setSettings(freshSettings);
+      }
+
+      try {
+        const [
+          lessonsRes,
+          questionsRes,
+          progressRes,
+          examsRes,
+          settingsRes,
+          logsRes,
+          ordersRes,
+          lbRes,
+          reportsRes,
+          coreCatalog,
+        ] = await Promise.all([
+          client.from('lessons').select('*').eq('user_id', activeUser.id).order('stt', { ascending: true }),
+          client.from('questions').select('*').eq('user_id', activeUser.id),
+          client.from('user_question_progress').select('*').eq('user_id', activeUser.id),
+          client
+            .from('exam_sessions')
+            .select('*')
+            .eq('user_id', activeUser.id)
+            .order('completed_at', { ascending: false }),
+          client.from('user_settings').select('*').eq('user_id', activeUser.id).maybeSingle(),
+          client.from('study_logs').select('*').eq('user_id', activeUser.id),
+          client
+            .from('payment_orders')
+            .select('*')
+            .eq('user_id', activeUser.id)
+            .order('created_at', { ascending: false }),
+          client
+            .from('mock_exam_leaderboard')
+            .select('*')
+            .order('score_percent', { ascending: false })
+            .limit(20),
+          client
+            .from('question_reports')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+          fetchLatestCoreCatalog(client),
+        ]);
+
+        if (lessonsRes.error) throw lessonsRes.error;
+
+        if (coreCatalog) {
+          setCoreCatalogMeta(extractCoreMeta(coreCatalog));
+          const nextCoreQIds = new Set<string>(SEED_QUESTION_ID_SET);
+          for (const cq of coreCatalog.questions) nextCoreQIds.add(cq.id);
+          coreQuestionIdsRef.current = nextCoreQIds;
+        } else {
+          const cached = readLocalCoreSnapshot();
+          if (cached) {
+            setCoreCatalogMeta(extractCoreMeta(cached));
+            const nextCoreQIds = new Set<string>(SEED_QUESTION_ID_SET);
+            for (const cq of cached.questions) nextCoreQIds.add(cq.id);
+            coreQuestionIdsRef.current = nextCoreQIds;
+          }
+        }
+
+        const activeCoreSnapshot: CoreCatalogSnapshot | null = coreCatalog || readLocalCoreSnapshot();
+        const coreLessonByStt = new Map((activeCoreSnapshot?.lessons || []).map((cl) => [cl.stt, cl]));
+
+        const buildCoreQuestionsForStudent = (): Question[] => {
+          const map = new Map<string, Question>();
+          for (const sq of SEED_QUESTIONS) map.set(sq.id, { ...sq, is_core: true });
+          for (const cq of activeCoreSnapshot?.questions || []) {
+            map.set(cq.id, { ...cq, is_core: true });
+          }
+          return Array.from(map.values());
+        };
+
+        const buildFreshStudentLessonsFromCore = (): Lesson[] => {
+          const base = SEED_LESSONS.map((s) => {
+            const coreEntry = coreLessonByStt.get(s.stt);
+            const norm = normalizeLesson(
+              {
+                stt: s.stt,
+                lesson_code: coreEntry?.lesson_code || s.lesson_code,
+                block_code: coreEntry?.block_code || s.block_code,
+                title: coreEntry?.title || s.title,
+                theory_markdown: coreEntry?.theory_markdown || s.theory_markdown || '',
+                clinical_pearls: coreEntry?.clinical_pearls || '',
+                user_notes: '',
+                status: 'not_started',
+                checklist: { ...DEFAULT_CHECKLIST },
+                theory_read_count: 0,
+                mcq_completed_count: 0,
+                case_completed_count: 0,
+                is_uncertain: false,
+                sources: [],
+                theory_docs: [],
+              },
+              s,
+              s
+            );
+            return { ...norm, is_core: true, core_locked: true };
+          });
+          // Also include Admin's custom core lessons (STT 322+)
+          for (const cl of activeCoreSnapshot?.lessons || []) {
+            if (!OFFICIAL_STT_SET.has(cl.stt)) {
+              base.push({
+                ...normalizeLesson(
+                  {
+                    stt: cl.stt,
+                    lesson_code: cl.lesson_code,
+                    block_code: cl.block_code || '',
+                    title: cl.title,
+                    theory_markdown: cl.theory_markdown || '',
+                    clinical_pearls: cl.clinical_pearls || '',
+                    is_custom: true,
+                    custom_module_name: cl.custom_module_name,
+                    user_notes: '',
+                    status: 'not_started',
+                    checklist: { ...DEFAULT_CHECKLIST },
+                  },
+                  { stt: cl.stt, lesson_code: cl.lesson_code, block_code: cl.block_code || '', title: cl.title }
+                ),
+                is_core: true,
+                core_locked: true,
+              });
+            }
+          }
+          return base;
+        };
+
+        let resolvedLessonsForAdminAutoPublish: Lesson[] = lessonsRef.current;
+        let resolvedQuestionsForAdminAutoPublish: Question[] = questionsRef.current;
+
+        if (!lessonsRes.data || lessonsRes.data.length === 0) {
+          // Brand new Cloud account:
+          // - Student account -> strictly seeded from Admin's Core Master Catalog (0% progress, isolated world!)
+          // - Owner Admin account -> seeded from local drafts if same device, else seed
+          const toSeed: Lesson[] = !isOwnerAccount
+            ? buildFreshStudentLessonsFromCore()
+            : switchedAccount
+              ? SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }))
+              : lessonsRef.current;
+
+          lessonsRef.current = toSeed;
+          setLessons(toSeed);
+          resolvedLessonsForAdminAutoPublish = toSeed;
+
+          let useV2Columns = true;
+          for (let i = 0; i < toSeed.length; i += 80) {
+            const chunk = toSeed.slice(i, i + 80);
+            let seedRes = await client
+              .from('lessons')
+              .upsert(
+                chunk.map((l) => buildLessonCloudRow(activeUser.id, l, useV2Columns)),
+                { onConflict: 'user_id,stt' }
+              );
+            if (seedRes.error && useV2Columns && isMissingColumnError(seedRes.error)) {
+              useV2Columns = false;
+              seedRes = await client
+                .from('lessons')
+                .upsert(
+                  chunk.map((l) => buildLessonCloudRow(activeUser.id, l, false)),
+                  { onConflict: 'user_id,stt' }
+                );
+            }
+            if (seedRes.error) throw seedRes.error;
+          }
+
+          const seedQuestionsToUpload: Question[] = !isOwnerAccount
+            ? buildCoreQuestionsForStudent()
+            : switchedAccount
+              ? SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }))
+              : (JSON.parse(localStorage.getItem(STORAGE_KEYS.QUESTIONS) || 'null') as Question[] | null) ||
+                SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
+
+          questionsRef.current = seedQuestionsToUpload;
+          setQuestions(seedQuestionsToUpload);
+          resolvedQuestionsForAdminAutoPublish = seedQuestionsToUpload;
+
+          if (seedQuestionsToUpload.length > 0) {
+            for (let i = 0; i < seedQuestionsToUpload.length; i += 100) {
+              const qChunk = seedQuestionsToUpload.slice(i, i + 100);
+              await client.from('questions').upsert(
+                qChunk.map((q) => ({
+                  user_id: activeUser.id,
+                  id: q.id,
+                  lesson_stt: q.lesson_stt,
+                  type: q.type,
+                  stem: q.stem,
+                  payload: q.payload,
+                  source_citation: q.reference || q.source_citation || '',
+                  difficulty: q.difficulty || 'medium',
+                })),
+                { onConflict: 'user_id,id' }
+              );
+            }
+          }
+
+          const initialSettings: UserSettings = {
+            ...DEFAULT_SETTINGS,
+            ...(isOwnerAccount && !switchedAccount ? settingsRef.current : {}),
+            role: isOwnerAccount ? 'admin' : 'student',
+            plan: isOwnerAccount ? 'ultra' : 'free',
+            ai_feedback_rules: isOwnerAccount && !switchedAccount ? settingsRef.current.ai_feedback_rules || [] : [],
+          };
+          settingsRef.current = initialSettings;
+          setSettings(initialSettings);
+
+          await client.from('user_settings').upsert(
+            {
+              user_id: activeUser.id,
+              exam_date: initialSettings.exam_date,
+              daily_goal: initialSettings.daily_goal,
+              gemini_model: initialSettings.gemini_model,
+            },
+            { onConflict: 'user_id' }
+          );
+        } else {
+          // Existing Cloud account:
+          const localByStt = switchedAccount
+            ? new Map<string, Lesson>()
+            : new Map(lessonsRef.current.map((l) => [l.stt, l]));
+          const lessonsToPushBack: Lesson[] = [];
+
+          const cloudLessons: Lesson[] = lessonsRes.data.map((row) => {
+            const local = localByStt.get(row.stt);
+            const coreEntry = coreLessonByStt.get(row.stt);
+            const cloudTheory = String(row.theory_markdown || '');
+            const localTheory = local?.theory_markdown || '';
+            const cloudTs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+            const localTs = local?.updated_at ? new Date(local.updated_at).getTime() : 0;
+
+            const isCoreLessonRow = OFFICIAL_STT_SET.has(row.stt) || Boolean(coreEntry);
+
+            // For Students: Admin Core lecture is ALWAYS authoritative & read-only on `main`!
+            // For Admin: Zero-Loss Smart Merge preserves newer unsynced local drafts.
+            const keepLocalContent =
+              isOwnerAccount &&
+              !switchedAccount &&
+              Boolean(local) &&
+              localTheory.trim().length > 0 &&
+              (!cloudTheory.trim() || (localTs > cloudTs + 2000 && localTheory.length >= cloudTheory.length * 0.5));
+
+            const authoritativeTheory =
+              !isOwnerAccount && isCoreLessonRow && coreEntry?.theory_markdown?.trim()
+                ? coreEntry.theory_markdown
+                : keepLocalContent
+                  ? localTheory
+                  : cloudTheory;
+
+            const authoritativePearls =
+              !isOwnerAccount && isCoreLessonRow && coreEntry?.clinical_pearls?.trim()
+                ? coreEntry.clinical_pearls
+                : row.clinical_pearls || local?.clinical_pearls || '';
+
+            const merged = normalizeLesson(
+              {
+                stt: row.stt,
+                lesson_code: (!isOwnerAccount && coreEntry?.lesson_code) || row.lesson_code,
+                block_code: row.block_code,
+                title: (!isOwnerAccount && coreEntry?.title) || row.title,
+                theory_markdown: authoritativeTheory,
+                user_notes:
+                  (keepLocalContent ? local?.user_notes : row.user_notes) || local?.user_notes || '',
+                status: (keepLocalContent ? local?.status : (row.status as LessonStatus)) || 'not_started',
+                sources:
+                  Array.isArray(row.sources) && row.sources.length > 0
+                    ? row.sources
+                    : local?.sources || [],
+                custom_prompt: row.custom_prompt || local?.custom_prompt || '',
+                use_custom_prompt:
+                  typeof row.use_custom_prompt === 'boolean'
+                    ? row.use_custom_prompt
+                    : Boolean(local?.use_custom_prompt),
+                theory_docs:
+                  Array.isArray(row.theory_docs) && row.theory_docs.length > 0
+                    ? row.theory_docs
+                    : local?.theory_docs || [],
+                clinical_pearls: authoritativePearls,
+                theory_read_count: Math.max(Number(row.theory_read_count || 0), local?.theory_read_count || 0),
+                mcq_completed_count: Math.max(Number(row.mcq_completed_count || 0), local?.mcq_completed_count || 0),
+                case_completed_count: Math.max(Number(row.case_completed_count || 0), local?.case_completed_count || 0),
+                is_uncertain:
+                  typeof row.is_uncertain === 'boolean' ? row.is_uncertain : Boolean(local?.is_uncertain),
+                checklist: row.checklist || local?.checklist || DEFAULT_CHECKLIST,
+                last_generated_prompt_hash: local?.last_generated_prompt_hash,
+                last_generated_sources_sig: local?.last_generated_sources_sig,
+                updated_at: keepLocalContent ? local?.updated_at : row.updated_at,
+              },
+              {
+                stt: row.stt,
+                lesson_code: row.lesson_code,
+                block_code: row.block_code,
+                title: row.title,
+              },
+              SEED_BY_STT.get(row.stt)
+            );
+
+            const tagged: Lesson = {
+              ...merged,
+              is_core: isCoreLessonRow,
+              core_locked: !isOwnerAccount && isCoreLessonRow,
+            };
+
+            if (keepLocalContent) {
+              lessonsToPushBack.push(tagged);
+            }
+            return tagged;
+          });
+
+          // For Students: inject any newly added Admin custom core lessons (STT 322+) they don't have yet
+          const existingSttSet = new Set(cloudLessons.map((l) => l.stt));
+          if (!isOwnerAccount && activeCoreSnapshot) {
+            for (const cl of activeCoreSnapshot.lessons) {
+              if (!existingSttSet.has(cl.stt)) {
+                cloudLessons.push({
+                  ...normalizeLesson(
+                    {
+                      stt: cl.stt,
+                      lesson_code: cl.lesson_code,
+                      block_code: cl.block_code || '',
+                      title: cl.title,
+                      theory_markdown: cl.theory_markdown || '',
+                      clinical_pearls: cl.clinical_pearls || '',
+                      is_custom: !OFFICIAL_STT_SET.has(cl.stt),
+                      custom_module_name: cl.custom_module_name,
+                      user_notes: '',
+                      status: 'not_started',
+                      checklist: { ...DEFAULT_CHECKLIST },
+                    },
+                    { stt: cl.stt, lesson_code: cl.lesson_code, block_code: cl.block_code || '', title: cl.title }
+                  ),
+                  is_core: true,
+                  core_locked: true,
+                });
+                existingSttSet.add(cl.stt);
+              }
+            }
+          }
+
+          // Preserve any unsynced local custom lessons ONLY if same account
+          if (!switchedAccount) {
+            for (const localL of lessonsRef.current) {
+              if (localL.is_custom && !existingSttSet.has(localL.stt)) {
+                cloudLessons.push(localL);
+                lessonsToPushBack.push(localL);
+              }
+            }
+          }
+
+          const mergedCloudLessons = mergeWithSeedLessons(cloudLessons).map((l) => {
+            const isCoreL = OFFICIAL_STT_SET.has(l.stt) || coreLessonByStt.has(l.stt);
+            return {
+              ...l,
+              is_core: isCoreL,
+              core_locked: !isOwnerAccount && isCoreL,
+            };
+          });
+          lessonsRef.current = mergedCloudLessons;
+          setLessons(mergedCloudLessons);
+          resolvedLessonsForAdminAutoPublish = mergedCloudLessons;
+
+          if (lessonsToPushBack.length > 0) {
+            Promise.allSettled(lessonsToPushBack.map((l) => syncLessonToCloud(l))).catch(() => {});
+          }
+
+          // Questions merge:
+          // - Student: Authoritative Core Questions (is_core: true) + Student's own added questions (is_core: false)
+          // - Admin: Union of Cloud + Local (same account) marked is_core: true
+          if (questionsRes.data) {
+            const cloudQs = questionsRes.data.map((row) => ({
+              id: row.id,
+              lesson_stt: row.lesson_stt,
+              type: row.type,
+              stem: row.stem,
+              payload: row.payload,
+              reference: row.source_citation || '',
+              source_citation: row.source_citation || '',
+              difficulty: row.difficulty || 'medium',
+              is_core: isOwnerAccount || coreQuestionIdsRef.current.has(row.id),
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            })) as Question[];
+
+            const byId = new Map<string, Question>();
+            // 1. Seed core questions
+            for (const sq of SEED_QUESTIONS) byId.set(sq.id, { ...sq, is_core: true });
+            // 2. Previous local questions ONLY if same account
+            if (!switchedAccount) {
+              for (const lq of questionsRef.current) byId.set(lq.id, lq);
+            }
+            // 3. User's own Cloud questions (including student's added personal questions!)
+            for (const cq of cloudQs) {
+              byId.set(cq.id, cq);
+            }
+            // 4. For Students: overlay Admin's LATEST Core Master questions so Core is always authoritative & immutable!
+            if (!isOwnerAccount && activeCoreSnapshot) {
+              for (const coreQ of activeCoreSnapshot.questions) {
+                byId.set(coreQ.id, { ...coreQ, is_core: true });
+              }
+            }
+
+            const finalQuestions = Array.from(byId.values());
+            questionsRef.current = finalQuestions;
+            setQuestions(finalQuestions);
+            resolvedQuestionsForAdminAutoPublish = finalQuestions;
+          }
+
+          if (progressRes.data) {
+            const pMap: Record<string, UserQuestionProgress> = switchedAccount ? {} : { ...progressRef.current };
+            for (const row of progressRes.data) {
+              pMap[row.question_id] = {
+                question_id: row.question_id,
+                lesson_stt: row.lesson_stt,
+                attempts: row.attempts,
+                correct_count: row.correct_count,
+                wrong_count: row.wrong_count,
+                consecutive_correct: row.consecutive_correct,
+                leitner_box: row.leitner_box,
+                ease_factor: row.ease_factor,
+                interval_days: row.interval_days,
+                next_review_at: row.next_review_at,
+                last_answered_at: row.last_answered_at,
+                last_is_correct: row.last_is_correct,
+                is_bookmarked: row.is_bookmarked,
+                needs_review: row.needs_review,
+              };
+            }
+            progressRef.current = pMap;
+            setProgress(pMap);
+          }
+
+          if (examsRes.data) {
+            setExamSessions(
+              examsRes.data.map((row) => ({
+                id: row.id,
+                title: row.title,
+                lesson_stts: row.lesson_stts || [],
+                total_questions: row.total_questions,
+                correct_questions: row.correct_questions,
+                score_percent: row.score_percent,
+                duration_seconds: row.duration_seconds,
+                details: Array.isArray(row.details) ? row.details : [],
+                completed_at: row.completed_at,
+              }))
+            );
+          }
+
+          if (!logsRes.error && Array.isArray(logsRes.data)) {
+            const act: Record<string, number> = switchedAccount ? {} : { ...activityRef.current };
+            for (const row of logsRes.data) {
+              const dKey = String(row.study_date);
+              act[dKey] = Math.max(act[dKey] || 0, Number(row.activity_count || 0));
+            }
+            activityRef.current = act;
+            setStudyActivity(act);
+          }
+
+          if (settingsRes.data) {
+            const cloudPrompt = String(settingsRes.data.global_master_prompt || '').trim();
+            const localPrompt = switchedAccount ? '' : String(settingsRef.current.global_master_prompt || '').trim();
+            const cloudPromptIsLegacy =
+              !cloudPrompt || cloudPrompt.startsWith(LEGACY_V2_PROMPT_PREFIX);
+            const finalPrompt = !cloudPromptIsLegacy
+              ? cloudPrompt
+              : localPrompt && !localPrompt.startsWith(LEGACY_V2_PROMPT_PREFIX)
+                ? localPrompt
+                : DEFAULT_GLOBAL_MASTER_PROMPT;
+
+            const rawPlanObj =
+              settingsRes.data.study_plan && typeof settingsRes.data.study_plan === 'object'
+                ? (settingsRes.data.study_plan as Record<string, unknown>)
+                : {};
+            const cloudUiProfile =
+              (rawPlanObj._ui_profile && typeof rawPlanObj._ui_profile === 'object'
+                ? (rawPlanObj._ui_profile as Record<string, unknown>)
+                : {}) as {
+                avatar_url?: string;
+                bg_preset?: UserSettings['bg_preset'];
+                bg_image_url?: string;
+                bg_opacity?: number;
+                display_name?: string;
+                school_cohort?: string;
+                ai_feedback_rules?: string[];
+                legal_consent_at?: string;
+                vietqr_config?: UserSettings['vietqr_config'];
+                lesson_highlights?: UserSettings['lesson_highlights'];
+                lesson_clozes?: UserSettings['lesson_clozes'];
+              };
+
+            // PER-USER ISOLATED AI RULES: never carry User A's rules when switching accounts!
+            const mergedRules = Array.from(
+              new Set([
+                ...(Array.isArray(cloudUiProfile.ai_feedback_rules)
+                  ? cloudUiProfile.ai_feedback_rules.map((r) => String(r).trim()).filter(Boolean)
+                  : []),
+                ...(!switchedAccount && Array.isArray(settingsRef.current.ai_feedback_rules)
+                  ? settingsRef.current.ai_feedback_rules.map((r) => String(r).trim()).filter(Boolean)
+                  : []),
+              ])
+            );
+
+            const nextSettings: UserSettings = {
+              ...(switchedAccount ? DEFAULT_SETTINGS : settingsRef.current),
+              exam_date: settingsRes.data.exam_date || DEFAULT_SETTINGS.exam_date,
+              daily_goal: settingsRes.data.daily_goal || DEFAULT_SETTINGS.daily_goal,
+              gemini_model: normalizeGeminiModel(settingsRes.data.gemini_model),
+              global_master_prompt: finalPrompt,
+              global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
+              auto_sync_enabled:
+                typeof settingsRes.data.auto_sync_enabled === 'boolean'
+                  ? settingsRes.data.auto_sync_enabled
+                  : true,
+              study_plan: settingsRes.data.study_plan || DEFAULT_SETTINGS.study_plan,
+              display_name: cloudUiProfile.display_name || (switchedAccount ? '' : settingsRef.current.display_name),
+              school_cohort: cloudUiProfile.school_cohort || (switchedAccount ? '' : settingsRef.current.school_cohort),
+              avatar_url:
+                typeof cloudUiProfile.avatar_url === 'string'
+                  ? cloudUiProfile.avatar_url
+                  : switchedAccount
+                    ? ''
+                    : settingsRef.current.avatar_url,
+              bg_preset: cloudUiProfile.bg_preset || (switchedAccount ? 'hmu-clean' : settingsRef.current.bg_preset || 'hmu-clean'),
+              bg_image_url:
+                typeof cloudUiProfile.bg_image_url === 'string'
+                  ? cloudUiProfile.bg_image_url
+                  : switchedAccount
+                    ? ''
+                    : settingsRef.current.bg_image_url,
+              bg_opacity:
+                typeof cloudUiProfile.bg_opacity === 'number'
+                  ? cloudUiProfile.bg_opacity
+                  : switchedAccount
+                    ? 88
+                    : settingsRef.current.bg_opacity ?? 88,
+              ai_feedback_rules: mergedRules,
+              legal_consent_at:
+                cloudUiProfile.legal_consent_at || (switchedAccount ? undefined : settingsRef.current.legal_consent_at),
+              vietqr_config: isOwnerAccount
+                ? cloudUiProfile.vietqr_config || (switchedAccount ? undefined : settingsRef.current.vietqr_config)
+                : undefined,
+              lesson_highlights:
+                cloudUiProfile.lesson_highlights || (switchedAccount ? undefined : settingsRef.current.lesson_highlights),
+              lesson_clozes:
+                cloudUiProfile.lesson_clozes || (switchedAccount ? undefined : settingsRef.current.lesson_clozes),
+              role: isOwnerAccount
+                ? settingsRef.current.role || 'admin'
+                : 'student',
+            };
+            settingsRef.current = nextSettings;
+            setSettings(nextSettings);
+          }
+
+          if (!ordersRes.error && Array.isArray(ordersRes.data)) {
+            setPaymentOrders(ordersRes.data as PaymentOrder[]);
+          }
+
+          if (!lbRes.error && Array.isArray(lbRes.data) && lbRes.data.length > 0) {
+            setLeaderboard(lbRes.data as LeaderboardEntry[]);
+          }
+
+          if (!reportsRes.error && Array.isArray(reportsRes.data)) {
+            const decodedCloudReports = reportsRes.data.map((row) => decodeReportRowFromCloud(row));
+            setQuestionReports((prevLocal) => {
+              const byId = new Map<string, QuestionReport>();
+              if (!switchedAccount) {
+                for (const r of prevLocal) byId.set(r.id, r);
+              }
+              for (const cr of decodedCloudReports) byId.set(cr.id, cr);
+              return Array.from(byId.values()).sort(
+                (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+              );
+            });
+          }
+        }
+
+        // AUTO-INITIALIZE ADMIN CORE SNAPSHOT IN BACKGROUND:
+        // If Admin logs in and no Core Master Snapshot exists in Supabase Storage yet, publish it automatically
+        // so any new Student Gmail immediately receives Admin's live authored lessons & questions!
+        if (isOwnerAccount && !coreCatalog && resolvedLessonsForAdminAutoPublish.length > 0) {
+          const snap = buildCoreCatalogSnapshot(
+            resolvedLessonsForAdminAutoPublish,
+            resolvedQuestionsForAdminAutoPublish,
+            activeUser.email || 'admin'
+          );
+          publishCoreCatalogToCloud(client, activeUser.id, snap)
+            .then((pubRes) => {
+              if (pubRes.ok) {
+                setCoreCatalogMeta(extractCoreMeta(snap));
+              }
+            })
+            .catch(() => {});
+        }
+
+        await registerDeviceAndSession(activeUser);
+        setSyncState('synced');
+        setSyncError(null);
+        setLastSyncedAt(new Date().toISOString());
+        return { ok: true };
+      } catch (err: unknown) {
+        const eObj = err as { code?: string; message?: string };
+        const rawMsg = eObj?.message || (err instanceof Error ? err.message : 'Lỗi không xác định');
+        const code = eObj?.code || '';
+        const friendly =
+          code === '42501' || rawMsg.toLowerCase().includes('permission denied')
+            ? 'Supabase báo thiếu quyền GRANT (mã 42501). Hãy chạy lệnh GRANT trong Supabase SQL Editor rồi bấm Đồng bộ ngay.'
+            : `${code ? `[${code}] ` : ''}${rawMsg}`;
+        console.error('Supabase sync error:', err);
+        setSyncState('error');
+        setSyncError(friendly);
+        return { ok: false, error: friendly };
+      }
+    },
+    [registerDeviceAndSession, syncLessonToCloud]
+  );
+
+  // 3. Subscribe to Supabase Auth (NO dependency on settings so it never re-fires spuriously!)
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    let mounted = true;
+    client.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      const sessionUser = data.session?.user ?? null;
+      userRef.current = sessionUser;
+      setUser(sessionUser);
+      if (sessionUser) {
+        pullOrSeedCloudData(sessionUser);
+      } else {
+        setSyncState('local');
+      }
+    });
+
+    const { data: authListener } = client.auth.onAuthStateChange((event, session) => {
+      const nextUser = session?.user ?? null;
+      userRef.current = nextUser;
+      setUser(nextUser);
+      if (nextUser && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+        pullOrSeedCloudData(nextUser);
+      } else if (!nextUser) {
+        setSyncState('local');
+        setDeviceLimitBlocked(false);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [pullOrSeedCloudData]);
+
+  // 4. Supabase Realtime 24/7 across lessons, questions, progress, study_logs, settings, subscriptions, payment_orders
+  const autoSyncEnabled = settings.auto_sync_enabled !== false;
+
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client || !user) return;
+    if (!autoSyncEnabled) {
+      setSyncState('offline');
+      return;
+    }
+
+    const channel = client
+      .channel(`hmu-realtime-v2-${user.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'lessons', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.eventType === 'DELETE' && payload.old && typeof payload.old === 'object') {
+            const oldStt = String((payload.old as Record<string, unknown>).stt || '');
+            if (oldStt && !OFFICIAL_STT_SET.has(oldStt)) {
+              setLessons((prev) => {
+                const next = prev.filter((l) => l.stt !== oldStt);
+                lessonsRef.current = next;
+                return next;
+              });
+            }
+          } else if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as Record<string, unknown>;
+            const rowStt = String(row.stt || '');
+            setLessons((prev) => {
+              const exists = prev.some((l) => l.stt === rowStt);
+              let next: Lesson[];
+              if (!exists && rowStt && !OFFICIAL_STT_SET.has(rowStt)) {
+                const incomingCustom = normalizeLesson(
+                  {
+                    stt: rowStt,
+                    lesson_code: String(row.lesson_code || `MC.${rowStt}`),
+                    block_code: String(row.block_code || ''),
+                    title: String(row.title || `Bài tự thêm ${rowStt}`),
+                    theory_markdown: String(row.theory_markdown ?? ''),
+                    user_notes: String(row.user_notes ?? ''),
+                    status: (row.status as LessonStatus) ?? 'not_started',
+                    sources: Array.isArray(row.sources) ? row.sources : [],
+                    custom_prompt: typeof row.custom_prompt === 'string' ? row.custom_prompt : '',
+                    use_custom_prompt: Boolean(row.use_custom_prompt),
+                    theory_docs: Array.isArray(row.theory_docs) ? row.theory_docs : [],
+                    clinical_pearls: typeof row.clinical_pearls === 'string' ? row.clinical_pearls : '',
+                    theory_read_count: Number(row.theory_read_count || 0),
+                    mcq_completed_count: Number(row.mcq_completed_count || 0),
+                    case_completed_count: Number(row.case_completed_count || 0),
+                    is_uncertain: Boolean(row.is_uncertain),
+                    checklist:
+                      row.checklist && typeof row.checklist === 'object'
+                        ? { ...DEFAULT_CHECKLIST, ...(row.checklist as LessonChecklist) }
+                        : { ...DEFAULT_CHECKLIST },
+                    is_custom: true,
+                    updated_at: String(row.updated_at ?? new Date().toISOString()),
+                  },
+                  {
+                    stt: rowStt,
+                    lesson_code: String(row.lesson_code || `MC.${rowStt}`),
+                    block_code: String(row.block_code || ''),
+                    title: String(row.title || `Bài tự thêm ${rowStt}`),
+                  }
+                );
+                next = [...prev, incomingCustom].sort((a, b) => parseInt(a.stt, 10) - parseInt(b.stt, 10));
+              } else {
+                next = prev.map((l) =>
+                  l.stt === rowStt
+                    ? {
+                        ...l,
+                        title: typeof row.title === 'string' && l.is_custom ? row.title : l.title,
+                        theory_markdown: String(row.theory_markdown ?? l.theory_markdown),
+                        user_notes: String(row.user_notes ?? l.user_notes),
+                        status: (row.status as LessonStatus) ?? l.status,
+                        sources: Array.isArray(row.sources) ? row.sources : l.sources,
+                        custom_prompt: typeof row.custom_prompt === 'string' ? row.custom_prompt : l.custom_prompt,
+                        use_custom_prompt:
+                          typeof row.use_custom_prompt === 'boolean' ? row.use_custom_prompt : l.use_custom_prompt,
+                        theory_docs: Array.isArray(row.theory_docs) ? row.theory_docs : l.theory_docs,
+                        clinical_pearls:
+                          typeof row.clinical_pearls === 'string' ? row.clinical_pearls : l.clinical_pearls,
+                        theory_read_count:
+                          typeof row.theory_read_count === 'number' ? row.theory_read_count : l.theory_read_count,
+                        mcq_completed_count:
+                          typeof row.mcq_completed_count === 'number'
+                            ? row.mcq_completed_count
+                            : l.mcq_completed_count,
+                        case_completed_count:
+                          typeof row.case_completed_count === 'number'
+                            ? row.case_completed_count
+                            : l.case_completed_count,
+                        is_uncertain: typeof row.is_uncertain === 'boolean' ? row.is_uncertain : l.is_uncertain,
+                        checklist:
+                          row.checklist && typeof row.checklist === 'object'
+                            ? { ...DEFAULT_CHECKLIST, ...(row.checklist as LessonChecklist) }
+                            : l.checklist,
+                        updated_at: String(row.updated_at ?? new Date().toISOString()),
+                      }
+                    : l
+                );
+              }
+              lessonsRef.current = next;
+              return next;
+            });
+            setLastSyncedAt(new Date().toISOString());
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'questions', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.eventType === 'DELETE' && payload.old && typeof payload.old === 'object') {
+            const oldId = String((payload.old as Record<string, unknown>).id || '');
+            setQuestions((prev) => prev.filter((q) => q.id !== oldId));
+          } else if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as Record<string, unknown>;
+            const incoming = {
+              id: String(row.id),
+              lesson_stt: String(row.lesson_stt),
+              type: row.type,
+              stem: String(row.stem),
+              payload: row.payload,
+              reference: String(row.source_citation || ''),
+              source_citation: String(row.source_citation || ''),
+              difficulty: (row.difficulty as Question['difficulty']) || 'medium',
+              updated_at: String(row.updated_at || new Date().toISOString()),
+            } as Question;
+            setQuestions((prev) => {
+              const idx = prev.findIndex((q) => q.id === incoming.id);
+              if (idx === -1) return [...prev, incoming];
+              const copy = [...prev];
+              copy[idx] = incoming;
+              return copy;
+            });
+          }
+          setLastSyncedAt(new Date().toISOString());
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_question_progress', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as UserQuestionProgress;
+            setProgress((prev) => {
+              const next = { ...prev, [row.question_id]: row };
+              progressRef.current = next;
+              return next;
+            });
+            setLastSyncedAt(new Date().toISOString());
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'study_logs', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as { study_date?: string; activity_count?: number };
+            if (row.study_date) {
+              setStudyActivity((prev) => {
+                const next = { ...prev, [row.study_date!]: Number(row.activity_count || 0) };
+                activityRef.current = next;
+                return next;
+              });
+            }
+            setLastSyncedAt(new Date().toISOString());
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_subscriptions', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as { plan?: SubscriptionPlan; active_session_id?: string };
+            // Auto-upgrade plan in Realtime when VietQR Webhook confirms payment!
+            if (row.plan && row.plan !== settingsRef.current.plan) {
+              const updated = { ...settingsRef.current, plan: row.plan };
+              settingsRef.current = updated;
+              setSettings(updated);
+              showToast(`Tài khoản của bạn vừa được kích hoạt gói ${row.plan.toUpperCase()} tự động!`, 'success');
+            }
+            // Single-Session Enforcement: kick old device ONLY for non-admin student accounts!
+            const isAdminExempt = isOwnerEmail(userRef.current?.email);
+            if (
+              !isAdminExempt &&
+              row.active_session_id &&
+              activeSessionIdRef.current &&
+              row.active_session_id !== activeSessionIdRef.current
+            ) {
+              logSecurityEvent('SESSION_KICKED', 'Phiên bị đăng xuất do phát hiện đăng nhập trên thiết bị khác.');
+              client.auth.signOut().finally(() => {
+                setUser(null);
+                setSyncState('local');
+                showToast('Tài khoản của bạn vừa được đăng nhập ở một thiết bị khác.', 'error');
+              });
+            }
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'payment_orders', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const ord = payload.new as PaymentOrder;
+            setPaymentOrders((prev) => {
+              const exists = prev.some((o) => o.order_code === ord.order_code);
+              return exists
+                ? prev.map((o) => (o.order_code === ord.order_code ? ord : o))
+                : [ord, ...prev];
+            });
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'question_reports' },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const decoded = decodeReportRowFromCloud(
+              payload.new as {
+                id: string;
+                question_id: string;
+                lesson_stt: string;
+                reason: string;
+                status: string;
+                reporter_email?: string | null;
+                created_at?: string | null;
+                resolved_at?: string | null;
+              }
+            );
+            setQuestionReports((prev) => {
+              const exists = prev.some((r) => r.id === decoded.id);
+              const next = exists
+                ? prev.map((r) => (r.id === decoded.id ? decoded : r))
+                : [decoded, ...prev];
+              return next.sort(
+                (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+              );
+            });
+          }
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setSyncState('synced');
+        }
+      });
+
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, [user, autoSyncEnabled, showToast, logSecurityEvent]);
+
+  // Auth methods
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    const client = getSupabaseClient();
+    if (!client) return { error: 'Chưa cấu hình biến môi trường Supabase.' };
+    const { error } = await client.auth.signInWithPassword({ email, password });
+    if (error) return { error: error.message };
+    return {};
+  }, []);
+
+  const signUpWithEmail = useCallback(async (email: string, password: string) => {
+    const client = getSupabaseClient();
+    if (!client) return { error: 'Chưa cấu hình biến môi trường Supabase.' };
+    const { error } = await client.auth.signUp({ email, password });
+    if (error) return { error: error.message };
+    return { message: 'Đăng ký thành công! Bạn có thể đăng nhập ngay hoặc kiểm tra email xác nhận.' };
+  }, []);
+
+  const signInWithGoogle = useCallback(async () => {
+    const client = getSupabaseClient();
+    if (!client) return { error: 'Chưa cấu hình biến môi trường Supabase.' };
+    const { error } = await client.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: typeof window !== 'undefined' ? `${window.location.origin}/settings` : undefined },
+    });
+    if (error) return { error: error.message };
+    return {};
+  }, []);
+
+  const signOut = useCallback(async () => {
+    const client = getSupabaseClient();
+    if (client) await client.auth.signOut();
+    userRef.current = null;
+    setUser(null);
+    setDeviceLimitBlocked(false);
+    setSyncState('local');
+
+    // Clear per-user localStorage cache cleanly so logging into another Gmail starts completely isolated!
+    try {
+      const keysToClear = [
+        STORAGE_KEYS.LESSONS,
+        STORAGE_KEYS.QUESTIONS,
+        STORAGE_KEYS.PROGRESS,
+        STORAGE_KEYS.EXAMS,
+        STORAGE_KEYS.SETTINGS,
+        STORAGE_KEYS.ACTIVITY,
+        STORAGE_KEYS.REPORTS,
+        STORAGE_KEYS.DEVICES,
+        STORAGE_KEYS.ORDERS,
+        STORAGE_KEYS.SEC_LOGS,
+        STORAGE_KEYS.LAST_UID,
+      ];
+      for (const k of keysToClear) localStorage.removeItem(k);
+    } catch {}
+
+    const freshLessons = SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }));
+    const freshQuestions = SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
+    lessonsRef.current = freshLessons;
+    questionsRef.current = freshQuestions;
+    progressRef.current = {};
+    activityRef.current = {};
+    reportsRef.current = [];
+    settingsRef.current = DEFAULT_SETTINGS;
+    setLessons(freshLessons);
+    setQuestions(freshQuestions);
+    setProgress({});
+    setExamSessions([]);
+    setStudyActivity({});
+    setQuestionReports([]);
+    setDevices([]);
+    setPaymentOrders([]);
+    setSecurityLogs([]);
+    setSettings(DEFAULT_SETTINGS);
+
+    showToast('Đã đăng xuất an toàn và làm sạch bộ nhớ tạm tài khoản cũ.', 'info');
+  }, [showToast]);
+
+  const forceCloudSync = useCallback(async () => {
+    if (!userRef.current) return;
+    const res = await pullOrSeedCloudData(userRef.current);
+    if (res?.ok) {
+      showToast('Đã đồng bộ dữ liệu mới nhất từ Supabase Cloud.', 'success');
+    } else if (res?.error) {
+      showToast(`Lỗi đồng bộ: ${res.error}`, 'error');
+    }
+  }, [pullOrSeedCloudData, showToast]);
+
+  const isCoreQuestion = useCallback((questionId: string): boolean => {
+    if (SEED_QUESTION_ID_SET.has(questionId) || coreQuestionIdsRef.current.has(questionId)) {
+      return true;
+    }
+    const found = questionsRef.current.find((q) => q.id === questionId);
+    return Boolean(found?.is_core);
+  }, []);
+
+  const publishCoreCatalog = useCallback(
+    async (silent = false): Promise<{ ok: boolean; error?: string }> => {
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (!activeUser || !isOwnerEmail(activeUser.email)) {
+        const msg = 'Chỉ tài khoản Admin chủ sở hữu mới có quyền xuất bản Bản cứng Core.';
+        if (!silent) showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (!client) {
+        const msg = 'Chưa kết nối Supabase Cloud.';
+        if (!silent) showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      setPublishingCore(true);
+      try {
+        const snapshot = buildCoreCatalogSnapshot(
+          lessonsRef.current,
+          questionsRef.current,
+          activeUser.email || 'admin'
+        );
+        const res = await publishCoreCatalogToCloud(client, activeUser.id, snapshot);
+        if (!res.ok) {
+          if (!silent) showToast(`Lỗi xuất bản Bản cứng Core: ${res.error}`, 'error');
+          return res;
+        }
+        const meta = extractCoreMeta(snapshot);
+        setCoreCatalogMeta(meta);
+        const nextCoreIds = new Set<string>(SEED_QUESTION_ID_SET);
+        for (const q of snapshot.questions) nextCoreIds.add(q.id);
+        coreQuestionIdsRef.current = nextCoreIds;
+
+        if (!silent) {
+          showToast(
+            `Đã xuất bản Bản cứng Core (${meta?.theory_count || 0} bài lý thuyết · ${meta?.question_count || 0} câu hỏi) cho toàn bộ Học viên!`,
+            'success'
+          );
+        }
+        return { ok: true };
+      } finally {
+        setPublishingCore(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Unified Lesson Patch (with Immutable Admin Core guard for Students!)
+  const updateLessonPatch = useCallback(
+    async (stt: string, patch: Partial<Lesson>) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+
+      let safePatch = patch;
+      const isCoreLesson = OFFICIAL_STT_SET.has(stt) || Boolean(existing.is_core) || Boolean(existing.core_locked);
+      if (!isAdminRef.current && isCoreLesson) {
+        // Students CANNOT modify Admin's core theory_markdown, clinical_pearls, title, or lesson_code!
+        const triedCoreEdit =
+          patch.theory_markdown !== undefined ||
+          patch.clinical_pearls !== undefined ||
+          patch.title !== undefined ||
+          patch.lesson_code !== undefined;
+        const { theory_markdown: _t, clinical_pearls: _p, title: _ti, lesson_code: _lc, ...allowedPersonalPatch } =
+          patch;
+        void _t;
+        void _p;
+        void _ti;
+        void _lc;
+        safePatch = allowedPersonalPatch;
+        if (triedCoreEdit && Object.keys(safePatch).length === 0) {
+          showToast(
+            'Bài giảng chính thuộc Bản cứng Core của Admin (chỉ đọc). Hãy thêm tab tài liệu riêng hoặc dùng Ghi chú cá nhân!',
+            'info'
+          );
+          return;
+        }
+      }
+
+      const updated: Lesson = {
+        ...existing,
+        ...safePatch,
+        updated_at: new Date().toISOString(),
+      };
+      const nextLessons = lessonsRef.current.map((l) => (l.stt === stt ? updated : l));
+      lessonsRef.current = nextLessons;
+      setLessons(nextLessons);
+      await syncLessonToCloud(updated);
+    },
+    [syncLessonToCloud, showToast]
+  );
+
+  const updateLessonTheory = useCallback(
+    (stt: string, theory_markdown: string) => updateLessonPatch(stt, { theory_markdown }),
+    [updateLessonPatch]
+  );
+
+  const updateLessonNotes = useCallback(
+    (stt: string, user_notes: string) => updateLessonPatch(stt, { user_notes }),
+    [updateLessonPatch]
+  );
+
+  const updateLessonStatus = useCallback(
+    (stt: string, status: LessonStatus) => updateLessonPatch(stt, { status }),
+    [updateLessonPatch]
+  );
+
+  const incrementTheoryReadCount = useCallback(
+    async (stt: string) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+      const nextCount = (existing.theory_read_count || 0) + 1;
+      const nextChecklist = { ...(existing.checklist || DEFAULT_CHECKLIST), theory: true };
+      const nextStatus: LessonStatus =
+        existing.status === 'not_started' ? 'in_progress' : existing.status;
+      await updateLessonPatch(stt, {
+        theory_read_count: nextCount,
+        checklist: nextChecklist,
+        status: nextStatus,
+      });
+      bumpTodayActivity(1);
+      showToast(`Đã ghi nhận hoàn thành lần đọc lý thuyết thứ ${nextCount}!`, 'success');
+    },
+    [updateLessonPatch, bumpTodayActivity, showToast]
+  );
+
+  const incrementMcqCompletedCount = useCallback(
+    async (stt: string) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+      const nextCount = (existing.mcq_completed_count || 0) + 1;
+      const nextChecklist = { ...(existing.checklist || DEFAULT_CHECKLIST), mcq: true };
+      await updateLessonPatch(stt, {
+        mcq_completed_count: nextCount,
+        checklist: nextChecklist,
+      });
+      bumpTodayActivity(1);
+      showToast(`Đã ghi nhận hoàn thành trọn bộ MCQ lần thứ ${nextCount}!`, 'success');
+    },
+    [updateLessonPatch, bumpTodayActivity, showToast]
+  );
+
+  const incrementCaseCompletedCount = useCallback(
+    async (stt: string) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+      const nextCount = (existing.case_completed_count || 0) + 1;
+      const nextChecklist = { ...(existing.checklist || DEFAULT_CHECKLIST), cases: true };
+      await updateLessonPatch(stt, {
+        case_completed_count: nextCount,
+        checklist: nextChecklist,
+      });
+      bumpTodayActivity(1);
+      showToast(`Đã ghi nhận hoàn thành trọn bộ Case lần thứ ${nextCount}!`, 'success');
+    },
+    [updateLessonPatch, bumpTodayActivity, showToast]
+  );
+
+  const toggleLessonUncertain = useCallback(
+    async (stt: string) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+      const next = !existing.is_uncertain;
+      await updateLessonPatch(stt, { is_uncertain: next });
+      showToast(
+        next ? 'Đã gắn cờ "Chưa chắc chắn / Cần ôn lại" cho bài này.' : 'Đã gỡ cờ "Chưa chắc chắn".',
+        'info'
+      );
+    },
+    [updateLessonPatch, showToast]
+  );
+
+  const toggleLessonChecklist = useCallback(
+    async (stt: string, key: keyof LessonChecklist) => {
+      const existing = lessonsRef.current.find((l) => l.stt === stt);
+      if (!existing) return;
+      const cur = existing.checklist || DEFAULT_CHECKLIST;
+      const nextChecklist: LessonChecklist = { ...cur, [key]: !cur[key] };
+      const allDone = nextChecklist.theory && nextChecklist.mcq && nextChecklist.tf && nextChecklist.cases;
+      const anyDone = nextChecklist.theory || nextChecklist.mcq || nextChecklist.tf || nextChecklist.cases;
+      const nextStatus: LessonStatus = allDone
+        ? 'completed'
+        : anyDone && existing.status === 'not_started'
+          ? 'in_progress'
+          : existing.status;
+      await updateLessonPatch(stt, { checklist: nextChecklist, status: nextStatus });
+    },
+    [updateLessonPatch]
+  );
+
+  const addCustomLesson = useCallback(
+    async (input: {
+      title: string;
+      moduleCode: string;
+      customModuleName?: string;
+      customPrompt?: string;
+    }): Promise<Lesson> => {
+      const maxSttNum = lessonsRef.current.reduce((acc, l) => {
+        const n = parseInt(l.stt, 10);
+        return Number.isFinite(n) && n > acc ? n : acc;
+      }, 321);
+      const nextStt = String(Math.max(322, maxSttNum + 1)).padStart(3, '0');
+      const normalizedModule = /^M\d{2}$/.test(input.moduleCode) ? input.moduleCode : 'MC';
+      const customInModule = lessonsRef.current.filter(
+        (l) => l.is_custom && l.lesson_code.startsWith(`${normalizedModule}.C`)
+      ).length;
+      const nextCode = `${normalizedModule}.C${String(customInModule + 1).padStart(2, '0')}`;
+      const cleanPrompt = (input.customPrompt || '').trim();
+
+      const newLesson: Lesson = {
+        stt: nextStt,
+        lesson_code: nextCode,
+        block_code: '',
+        title: input.title.trim(),
+        theory_markdown: '',
+        user_notes: '',
+        status: 'not_started',
+        sources: [],
+        custom_prompt: cleanPrompt,
+        use_custom_prompt: cleanPrompt.length > 0,
+        theory_docs: [],
+        clinical_pearls: '',
+        theory_read_count: 0,
+        mcq_completed_count: 0,
+        case_completed_count: 0,
+        is_uncertain: false,
+        checklist: { ...DEFAULT_CHECKLIST },
+        is_custom: true,
+        is_core: isAdminRef.current,
+        core_locked: false,
+        custom_module_name: input.customModuleName?.trim() || undefined,
+        updated_at: new Date().toISOString(),
+      };
+
+      const nextLessons = [...lessonsRef.current, newLesson];
+      lessonsRef.current = nextLessons;
+      setLessons(nextLessons);
+      await syncLessonToCloud(newLesson);
+      showToast(`Đã thêm bài học mới: STT ${nextStt} · ${nextCode} — ${newLesson.title}`, 'success');
+      return newLesson;
+    },
+    [syncLessonToCloud, showToast]
+  );
+
+  const deleteCustomLesson = useCallback(
+    async (stt: string) => {
+      const target = lessonsRef.current.find((l) => l.stt === stt);
+      if (!target || !target.is_custom || OFFICIAL_STT_SET.has(stt)) {
+        showToast('Chỉ có thể xóa các bài tự thêm (STT 322+), không xóa 321 bài gốc.', 'error');
+        return;
+      }
+      if (!isAdminRef.current && (target.is_core || target.core_locked)) {
+        showToast('Bài học này thuộc Bản cứng Core của Admin — tài khoản Học viên không thể xóa.', 'error');
+        return;
+      }
+      const nextLessons = lessonsRef.current.filter((l) => l.stt !== stt);
+      lessonsRef.current = nextLessons;
+      setLessons(nextLessons);
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+        await client.from('lessons').delete().eq('user_id', activeUser.id).eq('stt', stt);
+      }
+      showToast(`Đã xóa bài tự thêm STT ${stt} (${target.title}).`, 'info');
+    },
+    [showToast]
+  );
+
+  // Question & Progress mutations (Append-Only on Core for Students, Full Control for Admin!)
+  const upsertQuestions = useCallback(
+    async (newQuestions: Question[]) => {
+      const adminNow = isAdminRef.current;
+      const sanitized: Question[] = [];
+      let blockedCount = 0;
+
+      for (const q of newQuestions) {
+        const isExistingCore =
+          SEED_QUESTION_ID_SET.has(q.id) ||
+          coreQuestionIdsRef.current.has(q.id) ||
+          Boolean(questionsRef.current.find((ex) => ex.id === q.id)?.is_core);
+
+        if (!adminNow && isExistingCore) {
+          blockedCount += 1;
+          continue;
+        }
+        sanitized.push({
+          ...q,
+          is_core: adminNow ? true : false,
+          updated_at: new Date().toISOString(),
+        });
+      }
+
+      if (blockedCount > 0 && sanitized.length === 0) {
+        showToast(
+          'Không thể sửa hoặc ghi đè câu hỏi thuộc Bản cứng Core của Admin! Bạn chỉ có thể thêm câu mới.',
+          'error'
+        );
+        return;
+      }
+
+      const map = new Map(questionsRef.current.map((q) => [q.id, q]));
+      for (const q of sanitized) {
+        map.set(q.id, q);
+      }
+      const nextAll = Array.from(map.values());
+      questionsRef.current = nextAll;
+      setQuestions(nextAll);
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false && sanitized.length > 0) {
+        setSyncState('syncing');
+        const { error } = await client.from('questions').upsert(
+          sanitized.map((q) => ({
+            user_id: activeUser.id,
+            id: q.id,
+            lesson_stt: q.lesson_stt,
+            type: q.type,
+            stem: q.stem,
+            payload: q.payload,
+            source_citation: q.reference || q.source_citation || '',
+            difficulty: q.difficulty || 'medium',
+            updated_at: new Date().toISOString(),
+          })),
+          { onConflict: 'user_id,id' }
+        );
+        setSyncState(error ? 'error' : 'synced');
+        if (!error) setLastSyncedAt(new Date().toISOString());
+      }
+    },
+    [showToast]
+  );
+
+  const deleteQuestion = useCallback(
+    async (questionId: string) => {
+      if (!isAdminRef.current && isCoreQuestion(questionId)) {
+        showToast(
+          'Câu hỏi này thuộc Bản cứng Core của Admin — tài khoản Học viên chỉ được thêm câu mới, không thể xóa câu gốc!',
+          'error'
+        );
+        return;
+      }
+      const nextAll = questionsRef.current.filter((q) => q.id !== questionId);
+      questionsRef.current = nextAll;
+      setQuestions(nextAll);
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+        await client.from('questions').delete().eq('user_id', activeUser.id).eq('id', questionId);
+      }
+    },
+    [isCoreQuestion, showToast]
+  );
+
+  const syncProgressToCloud = useCallback(async (item: UserQuestionProgress) => {
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) return;
+    setSyncState('syncing');
+    const { error } = await client.from('user_question_progress').upsert(
+      {
+        user_id: activeUser.id,
+        ...item,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,question_id' }
+    );
+    setSyncState(error ? 'error' : 'synced');
+    if (!error) setLastSyncedAt(new Date().toISOString());
+  }, []);
+
+  const recordAnswer = useCallback(
+    async (questionId: string, lessonStt: string, isCorrect: boolean) => {
+      const nextRecord = calculateNextProgress(
+        progressRef.current[questionId],
+        questionId,
+        lessonStt,
+        isCorrect
+      );
+      const nextMap = { ...progressRef.current, [questionId]: nextRecord };
+      progressRef.current = nextMap;
+      setProgress(nextMap);
+      bumpTodayActivity(1);
+      await syncProgressToCloud(nextRecord);
+      return nextRecord;
+    },
+    [syncProgressToCloud, bumpTodayActivity]
+  );
+
+  const rateAnkiCard = useCallback(
+    async (questionId: string, rating: AnkiRating) => {
+      const cur = progressRef.current[questionId];
+      if (!cur) return null;
+      const nextRecord = rateCardAnki(cur, rating);
+      const nextMap = { ...progressRef.current, [questionId]: nextRecord };
+      progressRef.current = nextMap;
+      setProgress(nextMap);
+      bumpTodayActivity(1);
+      await syncProgressToCloud(nextRecord);
+      return nextRecord;
+    },
+    [syncProgressToCloud, bumpTodayActivity]
+  );
+
+  const toggleBookmark = useCallback(
+    async (questionId: string, lessonStt: string) => {
+      const cur = progressRef.current[questionId] ?? {
+        question_id: questionId,
+        lesson_stt: lessonStt,
+        attempts: 0,
+        correct_count: 0,
+        wrong_count: 0,
+        consecutive_correct: 0,
+        leitner_box: 1,
+        ease_factor: 2.5,
+        interval_days: 1,
+        next_review_at: null,
+        last_answered_at: null,
+        last_is_correct: null,
+        is_bookmarked: false,
+        needs_review: false,
+      };
+      const nextRecord: UserQuestionProgress = { ...cur, is_bookmarked: !cur.is_bookmarked };
+      const nextMap = { ...progressRef.current, [questionId]: nextRecord };
+      progressRef.current = nextMap;
+      setProgress(nextMap);
+      await syncProgressToCloud(nextRecord);
+    },
+    [syncProgressToCloud]
+  );
+
+  const saveExamSession = useCallback(async (session: ExamSession) => {
+    setExamSessions((prev) => [session, ...prev]);
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+      await client.from('exam_sessions').upsert(
+        {
+          user_id: activeUser.id,
+          id: session.id,
+          title: session.title,
+          lesson_stts: session.lesson_stts,
+          total_questions: session.total_questions,
+          correct_questions: session.correct_questions,
+          score_percent: session.score_percent,
+          duration_seconds: session.duration_seconds,
+          details: session.details,
+          completed_at: session.completed_at,
+        },
+        { onConflict: 'user_id,id' }
+      );
+    }
+  }, []);
+
+  const updateSettings = useCallback(async (patch: Partial<UserSettings>) => {
+    const isOwnerNow = isOwnerEmail(userRef.current?.email);
+    const safePatch: Partial<UserSettings> = { ...patch };
+    if (!isOwnerNow) {
+      // Security: non-owner clients can NEVER self-escalate role, plan, or Admin VietQR config!
+      delete safePatch.role;
+      delete safePatch.plan;
+      delete safePatch.vietqr_config;
+    }
+
+    const nextSettings: UserSettings = { ...settingsRef.current, ...safePatch };
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+
+    if (safePatch.auto_sync_enabled === false && userRef.current) {
+      setSyncState('offline');
+    }
+
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (client && activeUser && nextSettings.auto_sync_enabled !== false) {
+      const studyPlanWithProfile = {
+        ...(nextSettings.study_plan || DEFAULT_SETTINGS.study_plan),
+        _ui_profile: {
+          display_name: nextSettings.display_name || '',
+          school_cohort: nextSettings.school_cohort || '',
+          avatar_url: nextSettings.avatar_url || '',
+          bg_preset: nextSettings.bg_preset || 'hmu-clean',
+          bg_image_url: nextSettings.bg_image_url || '',
+          bg_opacity: nextSettings.bg_opacity ?? 88,
+          ai_feedback_rules: nextSettings.ai_feedback_rules || [],
+          legal_consent_at: nextSettings.legal_consent_at || '',
+          ...(isOwnerNow && nextSettings.vietqr_config ? { vietqr_config: nextSettings.vietqr_config } : {}),
+          lesson_highlights: nextSettings.lesson_highlights || {},
+          lesson_clozes: nextSettings.lesson_clozes || {},
+        },
+      };
+      const res = await client.from('user_settings').upsert(
+        {
+          user_id: activeUser.id,
+          exam_date: nextSettings.exam_date,
+          daily_goal: nextSettings.daily_goal,
+          gemini_model: nextSettings.gemini_model,
+          global_master_prompt: nextSettings.global_master_prompt || '',
+          auto_sync_enabled: true,
+          study_plan: studyPlanWithProfile,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+      if (res.error && isMissingColumnError(res.error)) {
+        await client.from('user_settings').upsert(
+          {
+            user_id: activeUser.id,
+            exam_date: nextSettings.exam_date,
+            daily_goal: nextSettings.daily_goal,
+            gemini_model: nextSettings.gemini_model,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id' }
+        );
+      }
+    }
+  }, []);
+
+  const addAiFeedbackRule = useCallback(
+    async (rule: string) => {
+      const cleaned = rule.trim();
+      if (!cleaned) return;
+      const existing = settingsRef.current.ai_feedback_rules || [];
+      if (existing.some((r) => r.toLowerCase() === cleaned.toLowerCase())) return;
+      const nextRules = [cleaned, ...existing].slice(0, 60);
+      await updateSettings({ ai_feedback_rules: nextRules });
+    },
+    [updateSettings]
+  );
+
+  const removeAiFeedbackRule = useCallback(
+    async (index: number) => {
+      const existing = settingsRef.current.ai_feedback_rules || [];
+      const nextRules = existing.filter((_, i) => i !== index);
+      await updateSettings({ ai_feedback_rules: nextRules });
+      showToast('Đã xóa quy tắc khỏi bộ nhớ AI.', 'info');
+    },
+    [updateSettings, showToast]
+  );
+
+  const submitQuestionReport = useCallback(
+    async (
+      questionId: string,
+      lessonStt: string,
+      reason: string,
+      meta?: Partial<QuestionReport>
+    ): Promise<QuestionReport> => {
+      const report: QuestionReport = {
+        id: generateId('rpt'),
+        question_id: questionId,
+        lesson_stt: lessonStt,
+        reason: reason.trim(),
+        status: meta?.status || 'open',
+        reporter_email: userRef.current?.email || 'local-user',
+        created_at: new Date().toISOString(),
+        question_stem: meta?.question_stem,
+        sub_question_id: meta?.sub_question_id,
+        ai_verdict: meta?.ai_verdict,
+        ai_headline: meta?.ai_headline,
+        ai_analysis: meta?.ai_analysis,
+        ai_reference: meta?.ai_reference,
+        changes_summary: meta?.changes_summary,
+        proposed_question: meta?.proposed_question ?? null,
+        lesson_learned_rule: meta?.lesson_learned_rule,
+        applied_fix: Boolean(meta?.applied_fix),
+      };
+      setQuestionReports((prev) => {
+        const next = [report, ...prev];
+        reportsRef.current = next;
+        return next;
+      });
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser) {
+        await client.from('question_reports').insert({
+          id: report.id,
+          user_id: activeUser.id,
+          reporter_email: report.reporter_email,
+          question_id: report.question_id,
+          lesson_stt: report.lesson_stt,
+          reason: encodeReportReasonForCloud(report),
+          status: report.status,
+        });
+      }
+      if (!meta?.ai_verdict) {
+        showToast('Đã gửi phản biện / góp ý câu hỏi về hệ thống Admin kiểm duyệt. Cảm ơn bạn!', 'success');
+      }
+      return report;
+    },
+    [showToast]
+  );
+
+  const updateQuestionReport = useCallback(
+    async (reportId: string, patch: Partial<QuestionReport>) => {
+      let updatedReport: QuestionReport | null = null;
+      setQuestionReports((prev) => {
+        const next = prev.map((r) => {
+          if (r.id !== reportId) return r;
+          updatedReport = { ...r, ...patch };
+          return updatedReport;
+        });
+        reportsRef.current = next;
+        return next;
+      });
+      const client = getSupabaseClient();
+      if (client && userRef.current && updatedReport) {
+        const rep = updatedReport as QuestionReport;
+        await client
+          .from('question_reports')
+          .update({
+            reason: encodeReportReasonForCloud(rep),
+            status: rep.status,
+            ...(rep.status === 'resolved'
+              ? { resolved_at: rep.resolved_at || new Date().toISOString() }
+              : {}),
+          })
+          .eq('id', reportId);
+      }
+    },
+    []
+  );
+
+  const applyReportFix = useCallback(
+    async (
+      reportId: string,
+      overrideQuestion?: Question | null,
+      overrideRule?: string
+    ): Promise<boolean> => {
+      const target = reportsRef.current.find((r) => r.id === reportId);
+      const revised = overrideQuestion ?? target?.proposed_question ?? null;
+      if (!revised) {
+        showToast('Báo lỗi này chưa có bản đề xuất sửa câu hỏi từ AI.', 'error');
+        return false;
+      }
+
+      await upsertQuestions([revised]);
+
+      const ruleToLearn = (overrideRule ?? target?.lesson_learned_rule ?? '').trim();
+      if (ruleToLearn) {
+        await addAiFeedbackRule(ruleToLearn);
+      }
+
+      if (target) {
+        await updateQuestionReport(reportId, {
+          status: 'resolved',
+          applied_fix: true,
+          proposed_question: revised,
+          lesson_learned_rule: ruleToLearn || target.lesson_learned_rule,
+          resolved_at: new Date().toISOString(),
+        });
+      }
+
+      showToast(
+        ruleToLearn
+          ? 'Đã cập nhật câu hỏi chuẩn mới lên Cloud & lưu bài học rút ra cho AI!'
+          : 'Đã cập nhật câu hỏi chuẩn mới lên Cloud!',
+        'success'
+      );
+      return true;
+    },
+    [upsertQuestions, addAiFeedbackRule, updateQuestionReport, showToast]
+  );
+
+  const resolveQuestionReport = useCallback(
+    async (reportId: string) => {
+      await updateQuestionReport(reportId, {
+        status: 'resolved',
+        resolved_at: new Date().toISOString(),
+      });
+      showToast('Đã đánh dấu xử lý xong phản hồi.', 'success');
+    },
+    [updateQuestionReport, showToast]
+  );
+
+  // Device removal (30-day swap limit to prevent account sharing)
+  const removeDevice = useCallback(
+    async (deviceId: string): Promise<{ error?: string }> => {
+      const lastSwap = settingsRef.current.device_swap_last_at;
+      const isAdminRole = isOwnerEmail(userRef.current?.email);
+      if (!isAdminRole && lastSwap) {
+        const daysSince = (Date.now() - new Date(lastSwap).getTime()) / (1000 * 60 * 60 * 24);
+        if (daysSince < 30) {
+          const left = Math.ceil(30 - daysSince);
+          return {
+            error: `Mỗi tài khoản chỉ được đổi thiết bị 1 lần mỗi 30 ngày (còn ${left} ngày nữa).`,
+          };
+        }
+      }
+
+      setDevices((prev) => prev.filter((d) => d.device_id !== deviceId));
+      setDeviceLimitBlocked(false);
+      await updateSettings({ device_swap_last_at: new Date().toISOString() });
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser) {
+        await client.from('user_devices').delete().eq('user_id', activeUser.id).eq('device_id', deviceId);
+        await registerDeviceAndSession(activeUser);
+      }
+      showToast('Đã gỡ thiết bị cũ thành công.', 'success');
+      return {};
+    },
+    [updateSettings, registerDeviceAndSession, showToast]
+  );
+
+  // VietQR Payment Order creation
+  const createPaymentOrder = useCallback(
+    async (plan: Exclude<SubscriptionPlan, 'free'>, months: 3 | 6 | 12): Promise<PaymentOrder> => {
+      const code = `HMU${Math.floor(100000 + Math.random() * 900000)}`;
+      const amount_vnd = PLAN_CONFIGS[plan].pricesVnd[months];
+      const order: PaymentOrder = {
+        order_code: code,
+        user_email: userRef.current?.email || 'khach@hmu.edu.vn',
+        plan,
+        duration_months: months,
+        amount_vnd,
+        status: 'PENDING',
+        created_at: new Date().toISOString(),
+      };
+      setPaymentOrders((prev) => [order, ...prev]);
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser) {
+        await client.from('payment_orders').insert({
+          order_code: order.order_code,
+          user_id: activeUser.id,
+          user_email: order.user_email,
+          plan: order.plan,
+          duration_months: order.duration_months,
+          amount_vnd: order.amount_vnd,
+          status: 'PENDING',
+        });
+      }
+      return order;
+    },
+    []
+  );
+
+  const confirmOrderPaidLocally = useCallback(
+    async (orderCode: string) => {
+      if (!isOwnerEmail(userRef.current?.email)) {
+        showToast('Chỉ tài khoản Chủ hệ thống (Admin) mới có quyền duyệt đơn thủ công.', 'error');
+        return;
+      }
+      const target = paymentOrders.find((o) => o.order_code === orderCode);
+      if (!target) return;
+      const now = new Date().toISOString();
+      setPaymentOrders((prev) =>
+        prev.map((o) => (o.order_code === orderCode ? { ...o, status: 'PAID', paid_at: now } : o))
+      );
+      await updateSettings({ plan: target.plan });
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser) {
+        await client
+          .from('payment_orders')
+          .update({ status: 'PAID', paid_at: now })
+          .eq('order_code', orderCode);
+        await client.from('user_subscriptions').upsert(
+          {
+            user_id: activeUser.id,
+            email: activeUser.email || '',
+            plan: target.plan,
+            ai_quota_monthly: PLAN_CONFIGS[target.plan].aiQuotaMonthly,
+            updated_at: now,
+          },
+          { onConflict: 'user_id' }
+        );
+      }
+      showToast(`Đã xác nhận thanh toán đơn ${orderCode} và kích hoạt gói ${target.plan.toUpperCase()}!`, 'success');
+    },
+    [paymentOrders, updateSettings, showToast]
+  );
+
+  const submitLeaderboardScore = useCallback(
+    async (entry: Omit<LeaderboardEntry, 'id' | 'created_at'>) => {
+      const full: LeaderboardEntry = {
+        ...entry,
+        id: generateId('lb'),
+        created_at: new Date().toISOString(),
+      };
+      setLeaderboard((prev) =>
+        [full, ...prev]
+          .sort((a, b) => b.score_percent - a.score_percent || a.duration_seconds - b.duration_seconds)
+          .slice(0, 30)
+      );
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser) {
+        await client.from('mock_exam_leaderboard').insert({
+          id: full.id,
+          user_id: activeUser.id,
+          display_name: full.display_name,
+          school_cohort: full.school_cohort,
+          exam_title: full.exam_title,
+          score_percent: full.score_percent,
+          total_questions: full.total_questions,
+          duration_seconds: full.duration_seconds,
+        });
+      }
+      showToast('Đã ghi danh kết quả vào Bảng xếp hạng Thi thử toàn quốc!', 'success');
+    },
+    [showToast]
+  );
+
+  const setGeminiApiKey = useCallback((key: string) => {
+    const trimmed = key.replace(/[^\x20-\x7E]/g, '').trim();
+    setGeminiApiKeyState(trimmed);
+    try {
+      if (trimmed) localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, trimmed);
+      else localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY);
+    } catch {}
+  }, []);
+
+  const exportFullBackup = useCallback((): FullBackupPayload => {
+    return {
+      version: '2.0.0',
+      exported_at: new Date().toISOString(),
+      lessons,
+      questions,
+      progress,
+      exam_sessions: examSessions,
+      settings,
+      study_activity: studyActivity,
+      question_reports: questionReports,
+    };
+  }, [lessons, questions, progress, examSessions, settings, studyActivity, questionReports]);
+
+  const restoreFullBackup = useCallback(
+    async (backup: FullBackupPayload) => {
+      const mergedLessons = mergeWithSeedLessons(backup.lessons);
+      lessonsRef.current = mergedLessons;
+      setLessons(mergedLessons);
+      if (Array.isArray(backup.questions)) setQuestions(backup.questions);
+      if (backup.progress && typeof backup.progress === 'object') {
+        progressRef.current = backup.progress;
+        setProgress(backup.progress);
+      }
+      if (Array.isArray(backup.exam_sessions)) setExamSessions(backup.exam_sessions);
+      if (backup.settings) {
+        const nextS = { ...DEFAULT_SETTINGS, ...backup.settings };
+        settingsRef.current = nextS;
+        setSettings(nextS);
+      }
+      if (backup.study_activity) {
+        activityRef.current = backup.study_activity;
+        setStudyActivity(backup.study_activity);
+      }
+      if (Array.isArray(backup.question_reports)) setQuestionReports(backup.question_reports);
+
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+        setSyncState('syncing');
+        let res = await client.from('lessons').upsert(
+          mergedLessons.map((l) => buildLessonCloudRow(activeUser.id, l, true)),
+          { onConflict: 'user_id,stt' }
+        );
+        if (res.error && isMissingColumnError(res.error)) {
+          await client.from('lessons').upsert(
+            mergedLessons.map((l) => buildLessonCloudRow(activeUser.id, l, false)),
+            { onConflict: 'user_id,stt' }
+          );
+        }
+        if (Array.isArray(backup.questions) && backup.questions.length > 0) {
+          await client.from('questions').upsert(
+            backup.questions.map((q) => ({
+              user_id: activeUser.id,
+              id: q.id,
+              lesson_stt: q.lesson_stt,
+              type: q.type,
+              stem: q.stem,
+              payload: q.payload,
+              source_citation: q.reference || q.source_citation || '',
+              difficulty: q.difficulty || 'medium',
+            })),
+            { onConflict: 'user_id,id' }
+          );
+        }
+        setSyncState('synced');
+        setLastSyncedAt(new Date().toISOString());
+      }
+      showToast('Đã khôi phục toàn bộ dữ liệu thành công!', 'success');
+    },
+    [showToast]
+  );
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      try { localStorage.setItem(STORAGE_KEYS.THEME, next); } catch {}
+      return next;
+    });
+  }, []);
+
+  const openAiTutor = useCallback((ctx?: AiTutorContext) => {
+    setTutorContext(ctx ?? null);
+    setTutorOpen(true);
+  }, []);
+
+  const closeAiTutor = useCallback(() => {
+    setTutorOpen(false);
+  }, []);
+
+  // SaaS 4-Tier Roles, Quota & Access (STRICT: Guests are NEVER Admin!)
+  const isOwner = isOwnerEmail(user?.email);
+  const isAdmin = Boolean(user && isOwner && settings.role !== 'student');
+  isAdminRef.current = isAdmin;
+  const plan: SubscriptionPlan = isAdmin ? 'ultra' : user ? settings.plan || 'free' : 'free';
+  const planDef = PLAN_CONFIGS[plan];
+  const isPro = isAdmin || plan !== 'free';
+  const canUseNotebookLmSources = isAdmin || planDef.allowNotebookLmSources;
+  const aiQuotaLimit = isAdmin ? -1 : planDef.aiQuotaMonthly;
+  const aiQuotaUsed = Number(settings.ai_used_this_month || 0);
+  const aiQuotaRemaining =
+    isAdmin || geminiApiKey.trim().length > 0
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, aiQuotaLimit - aiQuotaUsed);
+
+  const consumeAiQuota = useCallback((): boolean => {
+    if (isAdmin || geminiApiKey.trim().length > 0) return true;
+    const limit = PLAN_CONFIGS[settingsRef.current.plan || 'free'].aiQuotaMonthly;
+    const used = Number(settingsRef.current.ai_used_this_month || 0);
+    if (used >= limit) {
+      showToast(
+        limit === 0
+          ? 'Gói PLUS không gồm lượt gọi AI server. Hãy nâng cấp gói PRO/ULTRA hoặc nhập Gemini API Key cá nhân trong Cài đặt.'
+          : `Bạn đã dùng hết ${limit} lượt AI trong tháng này. Hãy nâng cấp gói cao hơn hoặc dùng API Key cá nhân.`,
+        'error'
+      );
+      return false;
+    }
+    updateSettings({
+      ai_used_this_month: used + 1,
+      ai_quota_month: currentMonthKey(),
+    });
+    return true;
+  }, [isAdmin, geminiApiKey, showToast, updateSettings]);
+
+  const isLessonUnlocked = useCallback(
+    (stt: string) => {
+      if (isAdmin) return true;
+      if (!OFFICIAL_STT_SET.has(stt)) return true; // Custom user lessons are always unlocked
+      return parseInt(stt, 10) <= PLAN_CONFIGS[plan].maxUnlockedStt;
+    },
+    [isAdmin, plan]
+  );
+
+  // Derived maps
+  const lessonMap = useMemo(() => new Map(lessons.map((l) => [l.stt, l])), [lessons]);
+
+  const questionCountByLesson = useMemo(() => {
+    const map = new Map<string, { total: number; mcq: number; tf: number; cases: number }>();
+    for (const q of questions) {
+      const cur = map.get(q.lesson_stt) ?? { total: 0, mcq: 0, tf: 0, cases: 0 };
+      if (q.type === 'MCQ_SINGLE') {
+        cur.mcq += 1;
+        cur.total += 1;
+      } else if (q.type === 'TRUE_FALSE_GROUP') {
+        cur.tf += 1;
+        cur.total += 1;
+      } else if (q.type === 'CLINICAL_CASE') {
+        cur.cases += 1;
+        cur.total += q.payload.sub_questions.length;
+      }
+      map.set(q.lesson_stt, cur);
+    }
+    return map;
+  }, [questions]);
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      lessons,
+      questions,
+      progress,
+      examSessions,
+      settings,
+      studyActivity,
+      questionReports,
+      hydrated,
+      isAdmin,
+      plan,
+      isPro,
+      canUseNotebookLmSources,
+      aiQuotaLimit,
+      aiQuotaUsed,
+      aiQuotaRemaining,
+      consumeAiQuota,
+      isLessonUnlocked,
+      currentDeviceId,
+      devices,
+      deviceLimitBlocked,
+      removeDevice,
+      paymentOrders,
+      createPaymentOrder,
+      confirmOrderPaidLocally,
+      securityLogs,
+      logSecurityEvent,
+      leaderboard,
+      submitLeaderboardScore,
+      lessonMap,
+      questionCountByLesson,
+      supabaseConfigured: isSupabaseConfigured,
+      user,
+      syncState,
+      syncError,
+      lastSyncedAt,
+      signInWithEmail,
+      signUpWithEmail,
+      signInWithGoogle,
+      signOut,
+      forceCloudSync,
+      updateLessonPatch,
+      updateLessonTheory,
+      updateLessonNotes,
+      updateLessonStatus,
+      incrementTheoryReadCount,
+      incrementMcqCompletedCount,
+      incrementCaseCompletedCount,
+      toggleLessonUncertain,
+      toggleLessonChecklist,
+      addCustomLesson,
+      deleteCustomLesson,
+      upsertQuestions,
+      deleteQuestion,
+      recordAnswer,
+      rateAnkiCard,
+      toggleBookmark,
+      saveExamSession,
+      submitQuestionReport,
+      updateQuestionReport,
+      applyReportFix,
+      resolveQuestionReport,
+      addAiFeedbackRule,
+      removeAiFeedbackRule,
+      coreCatalogMeta,
+      publishingCore,
+      publishCoreCatalog,
+      isCoreQuestion,
+      updateSettings,
+      geminiApiKey,
+      setGeminiApiKey,
+      exportFullBackup,
+      restoreFullBackup,
+      theme,
+      toggleTheme,
+      zenMode,
+      setZenMode,
+      labValuesOpen,
+      setLabValuesOpen,
+      upgradeModalOpen,
+      setUpgradeModalOpen,
+      guideOpen,
+      setGuideOpen,
+      guideHighlight,
+      triggerGuideHighlight,
+      clearGuideHighlight,
+      tutorOpen,
+      tutorContext,
+      openAiTutor,
+      closeAiTutor,
+      showToast,
+    }),
+    [
+      lessons,
+      questions,
+      progress,
+      examSessions,
+      settings,
+      studyActivity,
+      questionReports,
+      hydrated,
+      isAdmin,
+      plan,
+      isPro,
+      canUseNotebookLmSources,
+      aiQuotaLimit,
+      aiQuotaUsed,
+      aiQuotaRemaining,
+      consumeAiQuota,
+      isLessonUnlocked,
+      currentDeviceId,
+      devices,
+      deviceLimitBlocked,
+      removeDevice,
+      paymentOrders,
+      createPaymentOrder,
+      confirmOrderPaidLocally,
+      securityLogs,
+      logSecurityEvent,
+      leaderboard,
+      submitLeaderboardScore,
+      lessonMap,
+      questionCountByLesson,
+      user,
+      syncState,
+      syncError,
+      lastSyncedAt,
+      signInWithEmail,
+      signUpWithEmail,
+      signInWithGoogle,
+      signOut,
+      forceCloudSync,
+      updateLessonPatch,
+      updateLessonTheory,
+      updateLessonNotes,
+      updateLessonStatus,
+      incrementTheoryReadCount,
+      incrementMcqCompletedCount,
+      incrementCaseCompletedCount,
+      toggleLessonUncertain,
+      toggleLessonChecklist,
+      addCustomLesson,
+      deleteCustomLesson,
+      upsertQuestions,
+      deleteQuestion,
+      recordAnswer,
+      rateAnkiCard,
+      toggleBookmark,
+      saveExamSession,
+      submitQuestionReport,
+      updateQuestionReport,
+      applyReportFix,
+      resolveQuestionReport,
+      addAiFeedbackRule,
+      removeAiFeedbackRule,
+      coreCatalogMeta,
+      publishingCore,
+      publishCoreCatalog,
+      isCoreQuestion,
+      updateSettings,
+      geminiApiKey,
+      setGeminiApiKey,
+      exportFullBackup,
+      restoreFullBackup,
+      theme,
+      toggleTheme,
+      zenMode,
+      labValuesOpen,
+      upgradeModalOpen,
+      guideOpen,
+      guideHighlight,
+      triggerGuideHighlight,
+      clearGuideHighlight,
+      tutorOpen,
+      tutorContext,
+      openAiTutor,
+      closeAiTutor,
+      showToast,
+    ]
+  );
+
+  return (
+    <AppContext.Provider value={value}>
+      <ToastContext.Provider value={toasts}>{children}</ToastContext.Provider>
+    </AppContext.Provider>
+  );
+}
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

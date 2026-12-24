@@ -1,0 +1,25 @@
+{
+  "name": "HMU Residency Prep - Hệ thống Ôn thi Nội trú Y Hà Nội",
+  "short_name": "HMU Prep",
+  "description": "Ứng dụng PWA ôn thi Bác sĩ Nội trú Đại học Y Hà Nội với 321 bài học tích hợp, trắc nghiệm MCQ & Đúng/Sai, Case lâm sàng, Spaced Repetition và AI Tutor.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#ffffff",
+  "theme_color": "#0f3d82",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
