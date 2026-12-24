@@ -24,6 +24,7 @@ import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/utils';
 import { matchInstantWorkupTemplate } from '@/data/clinicalWorkupTemplates';
 import { safeClinicalPost } from '@/lib/clinicalFetch';
+import { DEFAULT_QUIZ_MODEL } from '@/lib/geminiModels';
 
 interface WorkupData {
   red_flags: string[];
@@ -299,7 +300,7 @@ export function BedsideWorkupCopilot() {
           sex,
           comorbidities: formattedComorbidities,
           vitals: formattedVitals,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );
@@ -345,7 +346,7 @@ export function BedsideWorkupCopilot() {
           findings_positive: posList.join('; '),
           findings_negative: negList.join('; '),
           labs_and_imaging: labsAndImaging,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );
@@ -382,7 +383,7 @@ export function BedsideWorkupCopilot() {
           allergies: formattedAllergies,
           comorbidities: formattedComorbidities,
           clinical_context: `Triệu chứng: ${chiefComplaint}. Sinh hiệu: ${formattedVitals}. CLS: ${labsAndImaging}. ${customNotes}`,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );

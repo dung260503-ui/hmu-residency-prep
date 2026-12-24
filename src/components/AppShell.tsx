@@ -966,7 +966,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <main
         className={cn(
           'relative z-10 flex-1 min-w-0 flex flex-col',
-          zenMode ? 'lg:pl-0 pb-12' : 'lg:pl-64 pb-28 lg:pb-14'
+          zenMode ? 'lg:pl-0 pb-16' : 'lg:pl-64 pb-36 lg:pb-20'
         )}
       >
         <div

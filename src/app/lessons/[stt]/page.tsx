@@ -34,7 +34,6 @@ import {
   RotateCcw,
   Save,
   Shuffle,
-  Sparkles,
   Stethoscope,
   StickyNote,
   Strikethrough,
@@ -161,6 +160,8 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [activeDocTabId, setActiveDocTabId] = useState<string>('main');
   const [addingDocTab, setAddingDocTab] = useState(false);
   const [newDocTabTitle, setNewDocTabTitle] = useState('');
+  const [newDocTabContent, setNewDocTabContent] = useState('');
+  const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
 
   // Exclusive Clinical Pearls Editor (Admin)
   const [editingPearls, setEditingPearls] = useState(false);
@@ -246,6 +247,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
 
   // AI generation state (Tab 2/3 questions & cases)
   const [aiLoading, setAiLoading] = useState<AiActionMode | null>(null);
+  const [genProgress, setGenProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Per-lesson reading position memory (remembers exact scrollY, tab, doc tab, and case across visits)
   const LESSON_READING_POS_KEY = 'hmu_lesson_reading_pos_v1';
@@ -962,26 +964,53 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   };
 
   const handleAddDocTab = async () => {
-    const title = newDocTabTitle.trim() || `Tài liệu #${theoryDocs.length + 2}`;
+    const title = newDocTabTitle.trim() || `Trang ${theoryDocs.length + 2}`;
+    if (renamingDocId) {
+      const nextDocs = theoryDocs.map((d) =>
+        d.id === renamingDocId ? { ...d, title, updated_at: new Date().toISOString() } : d
+      );
+      await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
+      setRenamingDocId(null);
+      setNewDocTabTitle('');
+      setAddingDocTab(false);
+      showToast(`Đã đổi tên trang thành "${title}".`, 'success');
+      return;
+    }
     const newTab: TheoryDocTab = {
       id: generateId('doc'),
       title,
-      content: '',
+      content: newDocTabContent,
       updated_at: new Date().toISOString(),
     };
     await updateLessonPatch(lesson.stt, { theory_docs: [...theoryDocs, newTab] });
     setActiveDocTabId(newTab.id);
-    setDraftTheory('');
+    setDraftTheory(newTab.content);
     setNewDocTabTitle('');
+    setNewDocTabContent('');
     setAddingDocTab(false);
-    showToast(`Đã tạo tab tài liệu "${title}".`, 'success');
+    showToast(`Đã tạo trang "${title}".`, 'success');
+  };
+
+  const openRenameDocDialog = () => {
+    const doc = theoryDocs.find((d) => d.id === activeDocTabId);
+    if (!doc) {
+      showToast('Trang "Bản chính" giữ nguyên tên.', 'info');
+      return;
+    }
+    setRenamingDocId(doc.id);
+    setNewDocTabTitle(doc.title);
+    setAddingDocTab(true);
   };
 
   const handleDeleteDocTab = async (tabId: string) => {
+    // "Bản chính" always remains, so the lesson never drops below 1 page.
     const nextDocs = theoryDocs.filter((d) => d.id !== tabId);
     await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
-    if (activeDocTabId === tabId) setActiveDocTabId('main');
-    showToast('Đã xóa tab tài liệu phụ.', 'info');
+    if (activeDocTabId === tabId) {
+      setActiveDocTabId('main');
+      setDraftTheory(lesson.theory_markdown || '');
+    }
+    showToast('Đã xóa trang.', 'info');
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1006,111 +1035,131 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     setActiveCaseIdx((idx) => Math.max(0, Math.min(idx, Math.max(0, clinicalCases.length - 2))));
   };
 
-  const handleGenerateTargeted = async (mode: 'mcq_5' | 'tf_1' | 'case_1' | 'questions') => {
+  const handleGenerateTargeted = async (mode: 'mcq_5' | 'tf_1' | 'case_1') => {
     if (aiLoading !== null) return;
     if (!consumeAiQuota()) return;
 
     const requestedCount =
       mode === 'mcq_5'
-        ? Math.max(1, Math.min(20, Math.floor(mcqAddCount) || 1))
+        ? Math.max(1, Math.min(50, Math.floor(mcqAddCount) || 1))
         : mode === 'tf_1'
-          ? Math.max(1, Math.min(10, Math.floor(tfAddCount) || 1))
-          : mode === 'case_1'
-            ? Math.max(1, Math.min(5, Math.floor(caseAddCount) || 1))
-            : undefined;
+          ? Math.max(1, Math.min(50, Math.floor(tfAddCount) || 1))
+          : Math.max(1, Math.min(5, Math.floor(caseAddCount) || 1));
 
+    // Auto-split into batches of ~10-15 questions to avoid timeouts / truncated JSON.
+    const batchSizes: number[] = [];
+    if (mode === 'case_1') {
+      batchSizes.push(requestedCount);
+    } else {
+      const batches = Math.ceil(requestedCount / 15);
+      const base = Math.floor(requestedCount / batches);
+      let rest = requestedCount - base * batches;
+      for (let i = 0; i < batches; i++) {
+        batchSizes.push(base + (rest > 0 ? 1 : 0));
+        if (rest > 0) rest--;
+      }
+    }
+
+    const expectedType =
+      mode === 'mcq_5' ? 'MCQ_SINGLE' : mode === 'tf_1' ? 'TRUE_FALSE_GROUP' : 'CLINICAL_CASE';
+    // Prefer the "Bản chính" page; fall back to the currently selected page.
+    const theoryForAi = (lesson.theory_markdown || '').trim() || (activeDocContent || '').trim();
+    const useGrounding = settings.enable_google_search_grounding !== false;
+
+    const sessionSummaries: string[] = [];
+    let savedTotal = 0;
     setAiLoading(mode);
+    if (mode !== 'case_1') setGenProgress({ done: 0, total: requestedCount });
     try {
-      const requestOnce = async () => {
-        const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
-        const res = await fetch('/api/ai/generate', {
-          method: 'POST',
-          headers: safeHeaders,
-          body: JSON.stringify({
-            mode,
-            count: requestedCount,
-            focus_topic: questionFocusTopic.trim(),
-            lesson: {
-              stt: lesson.stt,
-              lesson_code: lesson.lesson_code,
-              block_code: lesson.block_code,
-              title: lesson.title,
-              theory_markdown: lesson.theory_markdown,
-            },
-            existing_questions: existingQuestionSummaries,
-            ai_feedback_rules: settings.ai_feedback_rules || [],
-            model: settings.gemini_model,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          const err = new Error(data.error || `Gemini API báo lỗi (HTTP ${res.status})`) as Error & { status?: number };
-          err.status = res.status;
-          throw err;
+      for (const batchCount of batchSizes) {
+        const requestOnce = async () => {
+          const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
+          const res = await fetch('/api/ai/generate', {
+            method: 'POST',
+            headers: safeHeaders,
+            body: JSON.stringify({
+              mode,
+              count: batchCount,
+              focus_topic: questionFocusTopic.trim(),
+              lesson: {
+                stt: lesson.stt,
+                lesson_code: lesson.lesson_code,
+                block_code: lesson.block_code,
+                title: lesson.title,
+                theory_markdown: theoryForAi,
+              },
+              existing_questions: [...existingQuestionSummaries, ...sessionSummaries],
+              ai_feedback_rules: settings.ai_feedback_rules || [],
+              model: settings.gemini_model,
+              use_grounding: useGrounding,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const err = new Error(data.error || `Gemini API báo lỗi (HTTP ${res.status})`) as Error & { status?: number };
+            err.status = res.status;
+            throw err;
+          }
+          const validated = validateBulkQuestionsJson(data.raw_json || '', lesson.stt);
+          if (!validated.valid) {
+            throw new Error(validated.errors[0] || 'Dữ liệu AI sinh ra chưa đúng cấu trúc chuẩn.');
+          }
+          return validated;
+        };
+
+        let validated;
+        try {
+          validated = await requestOnce();
+        } catch (firstErr) {
+          const status = (firstErr as { status?: number })?.status;
+          const msg = firstErr instanceof Error ? firstErr.message : '';
+          const isFatal =
+            status === 400 ||
+            status === 401 ||
+            status === 403 ||
+            status === 429 ||
+            /API_KEY|hạn mức|không hợp lệ|thu hồi|Billing/i.test(msg);
+          if (isFatal) throw firstErr;
+          // Seamless 2nd pass on transient error or malformed payload
+          await new Promise((r) => setTimeout(r, 700));
+          validated = await requestOnce();
         }
-        const validated = validateBulkQuestionsJson(data.raw_json || '', lesson.stt);
-        if (!validated.valid) {
-          throw new Error(validated.errors[0] || 'Dữ liệu AI sinh ra chưa đúng cấu trúc chuẩn.');
+
+        const matching = validated.questions.filter((q) => q.type === expectedType);
+        const toSave = (matching.length > 0 ? matching : validated.questions).slice(0, batchCount);
+        await upsertQuestions(toSave);
+        savedTotal += toSave.length;
+        for (const q of toSave) {
+          if (q.type === 'MCQ_SINGLE') sessionSummaries.push(`[MCQ] ${q.stem.slice(0, 220)}`);
+          else if (q.type === 'TRUE_FALSE_GROUP') sessionSummaries.push(`[Đúng/Sai] ${q.stem.slice(0, 140)}`);
+          else if (q.type === 'CLINICAL_CASE') sessionSummaries.push(`[Case] ${q.stem.slice(0, 160)}`);
         }
-        return validated;
-      };
-
-      let validated;
-      try {
-        validated = await requestOnce();
-      } catch (firstErr) {
-        const status = (firstErr as { status?: number })?.status;
-        const msg = firstErr instanceof Error ? firstErr.message : '';
-        const isFatal =
-          status === 400 ||
-          status === 401 ||
-          status === 403 ||
-          status === 429 ||
-          /API_KEY|hạn mức|không hợp lệ|thu hồi|Billing/i.test(msg);
-        if (isFatal) throw firstErr;
-        // Seamless 2nd pass on transient error or malformed payload
-        await new Promise((r) => setTimeout(r, 700));
-        validated = await requestOnce();
+        if (mode !== 'case_1') setGenProgress({ done: Math.min(savedTotal, requestedCount), total: requestedCount });
+        if (batchSizes.length > 1) await new Promise((r) => setTimeout(r, 400));
       }
-
-      if (mode === 'questions') {
-        await upsertQuestions(validated.questions);
-        setQuizCreatorOpen(false);
-        setCaseCreatorOpen(false);
-        const mcqN = validated.questions.filter((q) => q.type === 'MCQ_SINGLE').length;
-        const tfN = validated.questions.filter((q) => q.type === 'TRUE_FALSE_GROUP').length;
-        const caseN = validated.questions.filter((q) => q.type === 'CLINICAL_CASE').length;
-        showToast(
-          `Đã tạo trọn gói mặc định (${mcqN} MCQ + ${tfN} Đúng/Sai + ${caseN} Case lâm sàng)!`,
-          'success'
-        );
-        return;
-      }
-
-      const expectedType =
-        mode === 'mcq_5' ? 'MCQ_SINGLE' : mode === 'tf_1' ? 'TRUE_FALSE_GROUP' : 'CLINICAL_CASE';
-      const matching = validated.questions.filter((q) => q.type === expectedType);
-      const toSave = matching.length > 0 ? matching : validated.questions;
-
-      await upsertQuestions(toSave);
 
       if (mode === 'mcq_5') {
         if (quizFilter === 'TRUE_FALSE_GROUP') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${toSave.length} câu MCQ chuẩn Nội trú HMU!`, 'success');
+        showToast(`Đã tạo và lưu thêm ${savedTotal} câu MCQ chuẩn Nội trú HMU!`, 'success');
       } else if (mode === 'tf_1') {
         if (quizFilter === 'MCQ_SINGLE') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${toSave.length} câu Đúng/Sai (4 ý HMU)!`, 'success');
+        showToast(`Đã tạo và lưu thêm ${savedTotal} câu Đúng/Sai (4 ý HMU)!`, 'success');
       } else {
         setActiveCaseIdx(clinicalCases.length);
         setCaseCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${toSave.length} Case lâm sàng (4 câu/case)!`, 'success');
+        showToast(`Đã tạo và lưu thêm ${savedTotal} Case lâm sàng (4 câu/case)!`, 'success');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Không thể sinh câu hỏi bằng AI.', 'error');
+      const base = err instanceof Error ? err.message : 'Không thể sinh câu hỏi bằng AI.';
+      showToast(
+        savedTotal > 0 ? `${base} (Đã lưu ${savedTotal}/${requestedCount} câu trước khi dừng.)` : base,
+        'error'
+      );
     } finally {
       setAiLoading(null);
+      setGenProgress(null);
     }
   };
 
@@ -1549,97 +1598,57 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
           <div className="space-y-4">
             {/* Slim 1-Row Reading Action Toolbar */}
             <div className="flex items-center justify-between gap-1.5 pb-0.5 relative">
-              {/* Multi-Tab Document Tabs (only show 'Bài chính' pill when extra tabs exist!) */}
+              {/* Multi-page sub-tab bar: Bản chính + extra pages + "+ Thêm trang" */}
               <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
-                {theoryDocs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDocTabId('main');
+                    setDraftTheory(lesson.theory_markdown || '');
+                    setEditorPreview(false);
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors',
+                    activeDocTabId === 'main'
+                      ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                  )}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Bản chính
+                </button>
+                {theoryDocs.map((doc) => (
                   <button
+                    key={doc.id}
                     type="button"
                     onClick={() => {
-                      setActiveDocTabId('main');
-                      setDraftTheory(lesson.theory_markdown || '');
+                      setActiveDocTabId(doc.id);
+                      setDraftTheory(doc.content || '');
                       setEditorPreview(false);
                     }}
                     className={cn(
-                      'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors',
-                      activeDocTabId === 'main'
-                        ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                    )}
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    Bài chính
-                  </button>
-                )}
-                {theoryDocs.map((doc) => (
-                  <div
-                    key={doc.id}
-                    className={cn(
-                      'inline-flex items-center rounded-lg border h-8 overflow-hidden shrink-0',
+                      'inline-flex items-center h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors',
                       activeDocTabId === doc.id
                         ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
                         : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                     )}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveDocTabId(doc.id);
-                        setDraftTheory(doc.content || '');
-                        setEditorPreview(false);
-                      }}
-                      className="px-2.5 h-full text-xs font-semibold cursor-pointer whitespace-nowrap"
-                    >
-                      {doc.title}
-                    </button>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteDocTab(doc.id)}
-                        aria-label={`Xóa tab ${doc.title}`}
-                        className="px-1.5 h-full opacity-75 hover:opacity-100 cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
+                    {doc.title}
+                  </button>
                 ))}
-                {(isAdmin || lesson.is_custom) && (
-                  addingDocTab ? (
-                    <div className="inline-flex items-center gap-1 h-8 rounded-lg border border-[#0f3d82] bg-white dark:bg-slate-900 px-2 shrink-0">
-                      <input
-                        type="text"
-                        value={newDocTabTitle}
-                        onChange={(e) => setNewDocTabTitle(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleAddDocTab()}
-                        placeholder="Tên tab..."
-                        className="w-24 text-xs bg-transparent focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleAddDocTab}
-                        className="text-xs font-bold text-[#0f3d82] dark:text-teal-400 cursor-pointer"
-                      >
-                        Lưu
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setAddingDocTab(false)}
-                        className="text-slate-400 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setAddingDocTab(true)}
-                      className="inline-flex items-center gap-1 h-8 px-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-[#0f3d82] whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Tab
-                    </button>
-                  )
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingDocId(null);
+                    setNewDocTabTitle('');
+                    setNewDocTabContent('');
+                    setAddingDocTab(true);
+                  }}
+                  className="inline-flex items-center gap-1 h-8 px-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-[#0f3d82] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Thêm trang
+                </button>
               </div>
 
               {/* Clean Right Controls: Nhập / Sửa Markdown + compact '⋯' Reading Options */}
@@ -1753,11 +1762,105 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                         <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
                         {isCoreReadOnlyMain ? 'Thêm bản Markdown riêng' : 'Nhập / Sửa bài giảng Markdown'}
                       </button>
+                      <div className="border-t border-slate-100 dark:border-slate-800 pt-1 mt-1 space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreToolsOpen(false);
+                            openRenameDocDialog();
+                          }}
+                          disabled={activeDocTabId === 'main'}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
+                          Đổi tên trang
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreToolsOpen(false);
+                            if (activeDocTabId === 'main' || theoryDocs.length === 0) {
+                              showToast('Không thể xóa: bài phải còn ít nhất 1 trang (Bản chính được giữ lại).', 'info');
+                              return;
+                            }
+                            if (window.confirm('Xóa trang này? Thao tác không thể hoàn tác.')) {
+                              void handleDeleteDocTab(activeDocTabId);
+                            }
+                          }}
+                          disabled={activeDocTabId === 'main' || theoryDocs.length === 0}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-[#b91c1c] dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Xóa trang
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
               </div>
             </div>
+
+            {addingDocTab && (
+              <div
+                className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-slate-900/50 p-3"
+                role="dialog"
+                aria-modal="true"
+              >
+                <div className="w-full max-w-xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-[#0f3d82] dark:text-[#93c5fd]">
+                      {renamingDocId ? 'Đổi tên trang' : 'Thêm trang lý thuyết'}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingDocTab(false);
+                        setRenamingDocId(null);
+                      }}
+                      aria-label="Đóng"
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={newDocTabTitle}
+                    onChange={(e) => setNewDocTabTitle(e.target.value)}
+                    placeholder="Tên trang (vd: ChatGPT, Gemini...)"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-[#0f3d82]"
+                  />
+                  {!renamingDocId && (
+                    <textarea
+                      value={newDocTabContent}
+                      onChange={(e) => setNewDocTabContent(e.target.value)}
+                      placeholder="Dán nội dung Markdown vào đây..."
+                      rows={10}
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#0f3d82]"
+                    />
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingDocTab(false);
+                        setRenamingDocId(null);
+                      }}
+                      className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleAddDocTab()}
+                      className="h-9 px-4 rounded-lg bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Lưu
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Active Recall Cloze Control Strip (for user-selected Custom Clozes created by highlighting text) */}
             {hasTheory && clozes.length > 0 && (
@@ -2136,7 +2239,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                       : 'border-[#0f3d82]/25 dark:border-teal-800 bg-white dark:bg-slate-900 text-[#0f3d82] dark:text-teal-300 hover:bg-[#f0f5ff] dark:hover:bg-teal-950/40'
                   )}
                 >
-                  {aiLoading === 'mcq_5' || aiLoading === 'tf_1' || aiLoading === 'questions' ? (
+                  {aiLoading === 'mcq_5' || aiLoading === 'tf_1' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Plus className="w-3.5 h-3.5" />
@@ -2150,31 +2253,14 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               {(quizCreatorOpen || totalQuizCount === 0) && (
                 <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4 space-y-3 shadow-xs">
                   <div className="flex flex-wrap items-center gap-2">
-                    {lessonQuestions.length === 0 && (
-                      <button
-                        id="btn-generate-starter-pack"
-                        type="button"
-                        disabled={aiLoading !== null}
-                        onClick={() => handleGenerateTargeted('questions')}
-                        className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#0f3d82] hover:bg-[#0b2f66] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                      >
-                        {aiLoading === 'questions' ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="w-3.5 h-3.5" />
-                        )}
-                        AI Tạo gói mặc định (5-1-1)
-                      </button>
-                    )}
-
                     <div className="inline-flex items-center h-9 rounded-lg border border-[#0f3d82]/30 dark:border-teal-700 bg-[#f0f5ff] dark:bg-teal-950/40 overflow-hidden">
                       <input
                         id="input-mcq-count"
                         type="number"
                         min={1}
-                        max={20}
+                        max={50}
                         value={mcqAddCount}
-                        onChange={(e) => setMcqAddCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                        onChange={(e) => setMcqAddCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
                         aria-label="Số câu MCQ muốn tạo thêm"
                         className="w-10 px-1 bg-transparent text-center font-mono text-xs font-bold text-[#0f3d82] dark:text-teal-200 focus:outline-none"
                       />
@@ -2199,9 +2285,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                         id="input-tf-count"
                         type="number"
                         min={1}
-                        max={10}
+                        max={50}
                         value={tfAddCount}
-                        onChange={(e) => setTfAddCount(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                        onChange={(e) => setTfAddCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
                         aria-label="Số câu Đúng/Sai muốn tạo thêm"
                         className="w-10 px-1 bg-transparent text-center font-mono text-xs font-bold text-[#b91c1c] dark:text-rose-200 focus:outline-none"
                       />
@@ -2231,6 +2317,23 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                       </Link>
                     )}
                   </div>
+
+                  {genProgress && (
+                    <div className="space-y-1" role="status" aria-live="polite">
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-[#0f3d82] dark:text-teal-300">
+                        <span>
+                          Đang tạo {Math.min(genProgress.done + 1, genProgress.total)}/{genProgress.total}...
+                        </span>
+                        <span className="font-mono">Đã lưu {genProgress.done}/{genProgress.total}</span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#0f3d82] transition-all duration-300"
+                          style={{ width: `${Math.round((genProgress.done / genProgress.total) * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {/* Personalized Focus Topic Input */}
                   <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-2">

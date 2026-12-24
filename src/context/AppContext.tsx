@@ -170,6 +170,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   bg_preset: 'hmu-clean',
   bg_image_url: '',
   bg_opacity: 88,
+  enable_google_search_grounding: true,
 };
 
 export type SyncState = 'local' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -1252,10 +1253,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   typeof row.use_custom_prompt === 'boolean'
                     ? row.use_custom_prompt
                     : Boolean(local?.use_custom_prompt),
-                theory_docs:
-                  Array.isArray(row.theory_docs) && row.theory_docs.length > 0
-                    ? row.theory_docs
-                    : local?.theory_docs || [],
+                theory_docs: Array.isArray(row.theory_docs) ? row.theory_docs : local?.theory_docs || [],
                 clinical_pearls: authoritativePearls,
                 theory_read_count: Math.max(Number(row.theory_read_count || 0), local?.theory_read_count || 0),
                 mcq_completed_count: Math.max(Number(row.mcq_completed_count || 0), local?.mcq_completed_count || 0),
@@ -1467,6 +1465,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 lesson_highlights?: UserSettings['lesson_highlights'];
                 lesson_clozes?: UserSettings['lesson_clozes'];
                 hidden_question_ids?: string[];
+                enable_google_search_grounding?: boolean;
               };
 
             // PER-USER ISOLATED AI RULES: never carry User A's rules when switching accounts!
@@ -1538,6 +1537,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               hidden_question_ids: Array.isArray(cloudUiProfile.hidden_question_ids)
                 ? cloudUiProfile.hidden_question_ids.map((id) => String(id).trim()).filter(Boolean)
                 : mergedHiddenIds,
+              enable_google_search_grounding:
+                typeof cloudUiProfile.enable_google_search_grounding === 'boolean'
+                  ? cloudUiProfile.enable_google_search_grounding
+                  : settingsRef.current.enable_google_search_grounding !== false,
               role: isOwnerAccount
                 ? settingsRef.current.role || 'admin'
                 : 'student',
@@ -2512,6 +2515,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           lesson_highlights: nextSettings.lesson_highlights || {},
           lesson_clozes: nextSettings.lesson_clozes || {},
           hidden_question_ids: nextSettings.hidden_question_ids || [],
+          enable_google_search_grounding: nextSettings.enable_google_search_grounding !== false,
         },
       };
       const res = await client.from('user_settings').upsert(

@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DEFAULT_GLOBAL_MASTER_PROMPT } from '@/lib/saasConfig';
 import { validateBulkQuestionsJson } from '@/lib/utils';
-import { buildModelFallbackChain, discoverLiveGeminiModels } from '@/lib/geminiModels';
+import {
+  buildModelFallbackChain,
+  discoverLiveGeminiModels,
+  modelSupportsGoogleSearchGrounding,
+} from '@/lib/geminiModels';
 import { guardAiApiRequest } from '@/lib/apiSecurity';
 
 export const maxDuration = 300;
@@ -19,14 +23,17 @@ type GenerateMode =
 const OPTION_KEYS = ['A', 'B', 'C', 'D'] as const;
 type OptionKey = (typeof OPTION_KEYS)[number];
 
-const CITATION_HIERARCHY_BLOCK = `HỆ THỐNG PHÂN TẦNG NGUỒN TÀI LIỆU Y KHOA BẮT BUỘC:
-- Nhóm 1 — Giáo trình & Sách giáo khoa chuẩn Việt Nam: Giáo trình Đại học Y Hà Nội (Giải phẫu, Sinh lý, Hóa sinh, Nội khoa, Ngoại khoa, Sản phụ khoa, Nhi khoa, Hồi sức cấp cứu... bản cập nhật mới nhất).
-- Nhóm 2 — Phác đồ Quốc gia & Bệnh viện tuyến cuối Việt Nam: Hướng dẫn chẩn đoán và điều trị của Bộ Y tế (BYT), phác đồ thực hành của Bệnh viện Bạch Mai, Bệnh viện Hữu nghị Việt Đức, Bệnh viện Phụ sản Trung ương, Bệnh viện Nhi Trung ương, Viện Tim mạch Quốc gia, Bệnh viện K...
-- Nhóm 3 — Tổ chức Y tế Thế giới & Guideline Quốc tế uy tín (cập nhật mới nhất): WHO, ESC/AHA/ACC (Tim mạch), GOLD/GINA (Hô hấp), ADA/KDIGO (Nội tiết - Thận), ACG/AASLD/EASL (Tiêu hóa - Gan mật), Surviving Sepsis Campaign (Hồi sức), FIGO/ACOG (Sản phụ khoa), Nelson / AAP (Nhi khoa), Harrison's Principles of Internal Medicine, Sabiston Textbook of Surgery.
+const CITATION_HIERARCHY_BLOCK = `DANH MỤC NGUỒN TRÍCH DẪN ĐƯỢC PHÉP (KHÓA CỨNG — CHỈ DÙNG CÁC NGUỒN THẬT SAU):
+- Giáo trình Đại học Y Hà Nội (theo đúng chuyên ngành của bài).
+- Sách kinh điển: Harrison's Principles of Internal Medicine, Sabiston Textbook of Surgery, Williams Obstetrics, Nelson Textbook of Pediatrics, Netter's Atlas of Human Anatomy, Guyton & Hall Textbook of Medical Physiology.
+- Guideline quốc tế lớn: ESC, AHA/ACC, GOLD, ADA, KDIGO (và các hiệp hội uy tín tương đương như GINA, WHO, Surviving Sepsis Campaign, FIGO/ACOG, AASLD/EASL).
+- Hướng dẫn chẩn đoán và điều trị của Bộ Y tế Việt Nam.
 
-QUY TẮC CHỐNG BỊA NGUỒN (ANTI-HALLUCINATION — BẮT BUỘC TUYỆT ĐỐI):
-- Chỉ trích dẫn đúng tên giáo trình, phác đồ Bộ Y tế hoặc tên guideline quốc tế có thật và khớp chính xác với chuyên ngành của bài học.
-- TUYỆT ĐỐI KHÔNG tự bịa số quyết định hành chính giả (vd: không tự chế "Quyết định số .../QĐ-BYT" nếu không chắc chắn 100%) và KHÔNG tự bịa số trang sách không chính xác.`;
+QUY TẮC CHỐNG BỊA NGUỒN (BẮT BUỘC TUYỆT ĐỐI):
+- Trường \`reference\` chỉ được ghi tên nguồn thuộc danh mục trên (kèm chương/phần/năm nếu chắc chắn).
+- KHÔNG chắc tên sách, số trang, số chương, năm hoặc số quyết định → TUYỆT ĐỐI KHÔNG tự bịa; chỉ ghi tên nguồn chung (vd: "Harrison's Principles of Internal Medicine — chương Tim mạch") hoặc "Giáo trình ĐH Y Hà Nội".
+- Cấm bịa số "Quyết định .../QĐ-BYT", số trang, DOI, tên tác giả.`;
+
 
 const HMU_EXAM_SYSTEM_INSTRUCTION = `Bạn là Hội đồng Ra đề thi Bác sĩ Nội trú Đại học Y Hà Nội (HMU) — chuẩn phân loại cao (cấp độ chuyên khoa lâm sàng và y học cơ sở tích hợp).
 Mọi câu hỏi sinh ra BẮT BUỘC tuân thủ tuyệt đối 6 nguyên tắc vàng sau:
@@ -370,8 +377,8 @@ export async function POST(req: NextRequest) {
 
     const mode: GenerateMode = body.mode || 'theory';
     const rawCount = Number(body.count);
-    const mcqCount = Number.isFinite(rawCount) ? Math.max(1, Math.min(20, Math.floor(rawCount))) : 5;
-    const tfCount = Number.isFinite(rawCount) ? Math.max(1, Math.min(10, Math.floor(rawCount))) : 1;
+    const mcqCount = Number.isFinite(rawCount) ? Math.max(1, Math.min(50, Math.floor(rawCount))) : 5;
+    const tfCount = Number.isFinite(rawCount) ? Math.max(1, Math.min(50, Math.floor(rawCount))) : 1;
     const caseCount = Number.isFinite(rawCount) ? Math.max(1, Math.min(5, Math.floor(rawCount))) : 1;
 
     const lesson = body.lesson as {
@@ -385,7 +392,7 @@ export async function POST(req: NextRequest) {
       ? body.existing_questions
           .map((s: unknown) => String(s || '').trim())
           .filter(Boolean)
-          .slice(0, 60)
+          .slice(0, 150)
       : [];
 
     if (!lesson?.title) {
@@ -401,7 +408,7 @@ export async function POST(req: NextRequest) {
     const tryModels = buildModelFallbackChain(String(body.model || ''), isTheoryMode ? 'theory' : 'quiz');
 
     const theoryContext = lesson.theory_markdown?.trim()
-      ? `\n\n=== NỘI DUNG LÝ THUYẾT HIỆN CÓ CỦA BÀI HỌC (NGỮ CẢNH THAM CHIẾU CHÍNH) ===\n${lesson.theory_markdown.trim().slice(0, 12000)}\n=== HẾT LÝ THUYẾT ===`
+      ? `\n\n=== NỘI DUNG LÝ THUYẾT HIỆN CÓ CỦA BÀI HỌC (NGUỒN CHÍNH — trang "Bản chính" hoặc trang người học đang chọn) ===\n${lesson.theory_markdown.trim().slice(0, 14000)}\n=== HẾT LÝ THUYẾT ===\nBẮT BUỘC KHỚP LÝ THUYẾT: câu hỏi phải bám sát nội dung trên; mọi ngưỡng số liệu, tiêu chuẩn chẩn đoán, phân độ, liều thuốc và phác đồ phải THỐNG NHẤT với bài này, không tự đưa ngưỡng/phác đồ mâu thuẫn.`
       : '';
 
     const dedupBlock =
@@ -644,16 +651,21 @@ Tất cả phần tử đều đặt \`lesson_stt: "${lesson.stt}"\`.`;
 
     const responseSchema = isTheoryMode ? null : getResponseSchemaForMode(mode);
 
-    const callGemini = async (targetModel: string, useStructuredSchema: boolean) => {
+    const wantGrounding = body.use_grounding === true;
+
+    const callGemini = async (targetModel: string, useStructuredSchema: boolean, ground = false) => {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent`;
+      // Grounding cannot be combined with JSON mime type / schema -> plain text, parsed afterwards.
       const generationConfig: Record<string, unknown> = isTheoryMode
         ? { maxOutputTokens: 65536, temperature: 0.35 }
-        : {
-            responseMimeType: 'application/json',
-            maxOutputTokens: 65536,
-            temperature: 0.4,
-            ...(useStructuredSchema && responseSchema ? { responseSchema } : {}),
-          };
+        : ground
+          ? { maxOutputTokens: 65536, temperature: 0.4 }
+          : {
+              responseMimeType: 'application/json',
+              maxOutputTokens: 65536,
+              temperature: 0.4,
+              ...(useStructuredSchema && responseSchema ? { responseSchema } : {}),
+            };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -665,6 +677,7 @@ Tất cả phần tử đều đặt \`lesson_stt: "${lesson.stt}"\`.`;
           system_instruction: { parts: [{ text: systemInstruction }] },
           contents: [{ role: 'user', parts: userParts }],
           generationConfig,
+          ...(ground ? { tools: [{ google_search: {} }] } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -683,11 +696,30 @@ Tất cả phần tử đều đặt \`lesson_stt: "${lesson.stt}"\`.`;
 
         // Attempt with strict responseSchema first (guarantees 100% valid JSON shape!),
         // and if the model ever returns 400 on schema complexity, immediately retry once without responseSchema.
-        const schemaModes = !isTheoryMode && responseSchema ? [true, false] : [false];
+        const schemaModes: Array<{ schema: boolean; ground: boolean }> = [];
+        if (!isTheoryMode && wantGrounding && modelSupportsGoogleSearchGrounding(candidate)) {
+          schemaModes.push({ schema: false, ground: true });
+        }
+        if (!isTheoryMode && responseSchema) {
+          schemaModes.push({ schema: true, ground: false }, { schema: false, ground: false });
+        } else {
+          schemaModes.push({ schema: false, ground: false });
+        }
 
-        for (const useSchema of schemaModes) {
+        for (const { schema: useSchema, ground } of schemaModes) {
           try {
-            const { res, json } = await callGemini(candidate, useSchema);
+            const { res, json } = await callGemini(candidate, useSchema, ground);
+
+            // Grounding is paid-tier / not always allowed: silently fall back to plain JSON mode.
+            if (!res.ok && ground) {
+              lastStatus = res.status;
+              lastRawError = String(json?.error?.message || `Gemini API trả về mã lỗi ${res.status}`);
+              if (res.status === 429) {
+                if (!quotaErrorMsg) quotaErrorMsg = lastRawError;
+                break;
+              }
+              continue;
+            }
 
             if (!res.ok) {
               lastStatus = res.status;
@@ -732,7 +764,12 @@ Tất cả phần tử đều đặt \`lesson_stt: "${lesson.stt}"\`.`;
             }
 
             // Server-side validation + normalization + answer-key rebalancing BEFORE responding!
-            const cleanedJson = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+            let cleanedJson = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+            if (ground) {
+              const s = cleanedJson.indexOf('[');
+              const e = cleanedJson.lastIndexOf(']');
+              if (s >= 0 && e > s) cleanedJson = cleanedJson.slice(s, e + 1);
+            }
             const checked = postProcessAndValidateQuestions(cleanedJson, lesson.stt, mode);
             if (checked.ok) {
               return NextResponse.json({

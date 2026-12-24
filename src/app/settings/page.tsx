@@ -32,7 +32,14 @@ import {
 import { useApp } from '@/context/AppContext';
 import { getSupabaseClient } from '@/lib/supabase';
 import { compressImageToDataUrl } from '@/lib/imageCompress';
-import { safeClinicalPost } from '@/lib/clinicalFetch';
+import { buildSafeApiHeaders, safeClinicalPost } from '@/lib/clinicalFetch';
+import {
+  DEFAULT_QUIZ_MODEL,
+  QUIZ_MODEL_OPTIONS,
+  isValidCustomTextGeminiModel,
+  modelSupportsGoogleSearchGrounding,
+  type DiscoveredGeminiModelInfo,
+} from '@/lib/geminiModels';
 import { cn } from '@/lib/utils';
 import type { SubscriptionPlan, UserSettings } from '@/types';
 
@@ -78,14 +85,35 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [changingPwd, setChangingPwd] = useState(false);
 
-  // Gemini key state
+  // Gemini key & dynamic model picker state
   const [keyDraft, setKeyDraft] = useState(geminiApiKey);
   const [showKey, setShowKey] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredGeminiModelInfo[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [customModelDraft, setCustomModelDraft] = useState('');
+
+  const DISCOVERED_MODELS_STORAGE_KEY = 'hmu_discovered_gemini_models_v1';
 
   useEffect(() => {
     setKeyDraft(geminiApiKey);
   }, [geminiApiKey]);
+
+  useEffect(() => {
+    try {
+      const cached = localStorage.getItem(DISCOVERED_MODELS_STORAGE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as DiscoveredGeminiModelInfo[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setDiscoveredModels(parsed);
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    setCustomModelDraft(settings.gemini_model || DEFAULT_QUIZ_MODEL);
+  }, [settings.gemini_model]);
 
   const openReportCount = questionReports.filter((r) => r.status === 'open').length;
   const autoSyncOn = settings.auto_sync_enabled !== false;
@@ -136,6 +164,70 @@ export default function SettingsPage() {
     showToast(keyDraft.trim() ? 'Đã lưu GEMINI_API_KEY cá nhân bảo mật trên thiết bị.' : 'Đã xóa GEMINI_API_KEY cá nhân.', 'success');
   };
 
+  const handleLoadGeminiModels = async () => {
+    const k = (keyDraft.trim() || geminiApiKey).replace(/[^\x20-\x7E]/g, '').trim();
+    if (!k && !isAdmin) {
+      showToast('Hãy nhập và lưu GEMINI_API_KEY trước khi tải danh sách model khả dụng.', 'error');
+      return;
+    }
+    if (k && k !== geminiApiKey) {
+      setGeminiApiKey(k);
+    }
+    setLoadingModels(true);
+    try {
+      const safeHeaders = await buildSafeApiHeaders(k);
+      const res = await fetch('/api/ai/models?refresh=1', {
+        method: 'GET',
+        headers: safeHeaders,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        models?: DiscoveredGeminiModelInfo[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Không thể tải danh sách model (HTTP ${res.status}).`);
+      }
+      const list = Array.isArray(data.models) ? data.models : [];
+      if (list.length === 0) {
+        showToast('Không tìm thấy model sinh văn bản/JSON nào khả dụng cho API Key này.', 'info');
+        return;
+      }
+      setDiscoveredModels(list);
+      try {
+        localStorage.setItem(DISCOVERED_MODELS_STORAGE_KEY, JSON.stringify(list));
+      } catch {}
+
+      const currentModel = (settings.gemini_model || '').trim();
+      const hasCurrent = list.some((m) => m.id === currentModel);
+      if (!hasCurrent && list[0]?.id) {
+        await updateSettings({ gemini_model: list[0].id });
+      }
+      showToast(`Đã tải ${list.length} model sinh văn bản/JSON khả dụng từ Google Gemini API!`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Lỗi tải danh sách model Gemini.', 'error');
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  const handleApplyCustomModel = async () => {
+    const cleaned = customModelDraft.trim().replace(/^models\//i, '');
+    if (!cleaned) {
+      showToast('Vui lòng nhập tên model (VD: gemini-3.8-flash).', 'error');
+      return;
+    }
+    if (!isValidCustomTextGeminiModel(cleaned)) {
+      showToast(
+        'Tên model không hợp lệ hoặc thuộc nhóm model cũ đã ngừng/không hỗ trợ sinh văn bản & JSON.',
+        'error'
+      );
+      return;
+    }
+    await updateSettings({ gemini_model: cleaned });
+    setCustomModelDraft(cleaned);
+    showToast(`Đã áp dụng model "${cleaned}" cho Tab 2/3, Lâm sàng & AI Tutor!`, 'success');
+  };
+
   const handleTestGeminiKey = async () => {
     const k = (keyDraft.trim() || geminiApiKey).replace(/[^\x20-\x7E]/g, '').trim();
     if (!k) {
@@ -161,8 +253,33 @@ export default function SettingsPage() {
     }
   };
 
+  const mergedModelOptions = React.useMemo(() => {
+    const map = new Map<string, { value: string; label: string }>();
+    if (discoveredModels.length > 0) {
+      for (const m of discoveredModels) {
+        map.set(m.id, {
+          value: m.id,
+          label:
+            m.displayName && m.displayName !== m.id
+              ? `${m.id} — ${m.displayName}`
+              : m.id,
+        });
+      }
+    }
+    for (const opt of QUIZ_MODEL_OPTIONS) {
+      if (!map.has(opt.value)) {
+        map.set(opt.value, { value: opt.value, label: opt.label });
+      }
+    }
+    const active = (settings.gemini_model || DEFAULT_QUIZ_MODEL).trim();
+    if (active && !map.has(active)) {
+      map.set(active, { value: active, label: `${active} (Tùy chỉnh)` });
+    }
+    return Array.from(map.values());
+  }, [discoveredModels, settings.gemini_model]);
+
   return (
-    <div className="space-y-6 max-w-4xl">
+    <div className="space-y-6 max-w-4xl pb-12 sm:pb-10">
       <div>
         <p className="text-xs font-mono font-semibold uppercase tracking-wider text-teal-700 dark:text-teal-400 mb-1">
           Tài khoản · Đồng bộ 24/7 · Cấu hình AI · Thiết bị &amp; Gói VIP
@@ -575,21 +692,61 @@ export default function SettingsPage() {
                 </label>
                 <select
                   id="select-quiz-model"
-                  value={
-                    ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-2.5-pro'].includes(
-                      settings.gemini_model || ''
-                    )
-                      ? settings.gemini_model
-                      : 'gemini-2.5-flash'
-                  }
+                  value={settings.gemini_model || DEFAULT_QUIZ_MODEL}
                   onChange={(e) => updateSettings({ gemini_model: e.target.value })}
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-xs font-mono"
                 >
-                  <option value="gemini-2.5-flash">gemini-2.5-flash (Chuẩn)</option>
-                  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Nhanh)</option>
-                  <option value="gemini-3-flash-preview">gemini-3-flash-preview (Mới)</option>
-                  <option value="gemini-2.5-pro">gemini-2.5-pro (Trả phí)</option>
+                  {mergedModelOptions.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
                 </select>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleLoadGeminiModels}
+                    disabled={loadingModels}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-[#0F3D82] dark:text-sky-300 disabled:opacity-60"
+                  >
+                    {loadingModels ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Tải danh sách model từ Gemini API
+                  </button>
+                  {discoveredModels.length > 0 && (
+                    <span className="text-[11px] text-slate-500">{discoveredModels.length} model khả dụng</span>
+                  )}
+                </div>
+                <div className="mt-2 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={customModelDraft}
+                    onChange={(e) => setCustomModelDraft(e.target.value)}
+                    placeholder="Tự nhập tên model (vd: gemini-3.8-flash)"
+                    className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyCustomModel}
+                    className="rounded-xl bg-[#0F3D82] text-white px-3 py-2 text-xs font-semibold"
+                  >
+                    Áp dụng
+                  </button>
+                </div>
+                <label className="mt-3 flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={settings.enable_google_search_grounding !== false}
+                    onChange={(e) => updateSettings({ enable_google_search_grounding: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    Bật Google Search Grounding khi tạo đề (chỉ áp dụng nếu model hỗ trợ
+                    {modelSupportsGoogleSearchGrounding(settings.gemini_model || DEFAULT_QUIZ_MODEL)
+                      ? ')'
+                      : '; model hiện tại không hỗ trợ nên sẽ bỏ qua)'}
+                    .
+                  </span>
+                </label>
               </div>
 
               <div>

@@ -28,6 +28,7 @@ import {
 } from '@/data/clinicalCalculators';
 import { lookupOfflineDrugMonograph } from '@/data/offlineDrugDb';
 import { checkOfflineDrugInteractions } from '@/data/offlineDrugInteractions';
+import { DEFAULT_QUIZ_MODEL } from '@/lib/geminiModels';
 
 interface DrugMonograph {
   generic_name: string;
@@ -192,7 +193,7 @@ export function DrugPrepStudio() {
           weight_kg: lookupWeight,
           egfr: lookupEgfr,
           pregnant: lookupPregnant,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );
@@ -241,7 +242,7 @@ export function DrugPrepStudio() {
           action: 'interactions',
           drugs: rxList,
           egfr: rxEgfr,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );

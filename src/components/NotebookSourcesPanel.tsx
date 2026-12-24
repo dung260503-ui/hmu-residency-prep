@@ -23,6 +23,7 @@ import {
 import { useApp } from '@/context/AppContext';
 import { cn, generateId } from '@/lib/utils';
 import { safeClinicalPost } from '@/lib/clinicalFetch';
+import { DEFAULT_THEORY_MODEL } from '@/lib/geminiModels';
 import type { Lesson, LessonSource } from '@/types';
 
 interface NotebookSourcesPanelProps {
@@ -296,7 +297,7 @@ export function NotebookSourcesPanel({
                   {sources.length} nguồn
                 </span>
                 <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                  {settings.theory_model || 'gemini-2.5-flash'} · Streaming 65K
+                  {settings.theory_model || DEFAULT_THEORY_MODEL} · Streaming 65K
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">

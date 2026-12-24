@@ -13,6 +13,7 @@ import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/utils';
 import { MarkdownViewer } from '@/components/MarkdownViewer';
 import { safeClinicalGet, safeClinicalPost } from '@/lib/clinicalFetch';
+import { DEFAULT_QUIZ_MODEL } from '@/lib/geminiModels';
 
 interface PubMedArticleCard {
   pmid: string;
@@ -85,7 +86,7 @@ export function PubMedDailyRadar() {
           pmid: art.pmid,
           title: art.title,
           journal: art.journal,
-          model: settings.gemini_model || 'gemini-2.5-flash',
+          model: settings.gemini_model || DEFAULT_QUIZ_MODEL,
         },
         geminiApiKey
       );

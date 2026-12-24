@@ -48,3 +48,11 @@ Nền tảng ôn thi Bác sĩ Nội trú Đại học Y Hà Nội & 128 CCHN Qu�
   - `src/lib/` — `supabase.ts`, `spacedRepetition.ts`, `geminiModels.ts`, `lectureValidator.ts`, `apiSecurity.ts`, `saasConfig.ts`, `coreCatalog.ts`.
   - `src/types/index.ts` — Định nghĩa TypeScript toàn dự án.
   - `supabase/` — `schema.sql`, `schema_saas_upgrade.sql`, `schema_security_hardening.sql`.
+
+## Cập nhật gần nhất (Tab 2 batching, Model động, Lý thuyết đa trang)
+- **Model Gemini**: bỏ list cứng `gemini-2.5-*`; mặc định `gemini-3.8-flash` (`src/lib/geminiModels.ts`). Cài đặt có nút "Tải danh sách model từ Gemini API" (`/api/ai/models`, dùng key đã lưu) + ô nhập model tùy chỉnh + công tắc Google Search Grounding (chỉ chạy khi model hỗ trợ, tự fallback nếu lỗi).
+- **Tab 2**: bỏ nút gói mặc định 5-1-1; `+ Thêm MCQ`/`+ Thêm Đ/S` tối đa 50 câu/lần, client tự chia đợt 10–15 câu tuần tự, lưu từng đợt, gửi kèm tóm tắt câu đã có + câu vừa sinh để chống trùng; thanh tiến độ `Đang tạo X/N`.
+- **Prompt** (`api/ai/generate`): danh mục nguồn khóa cứng (cấm bịa nguồn/số trang), bám Lý thuyết `Bản chính` (hoặc trang đang chọn) và thống nhất ngưỡng/phác đồ.
+- **Tab 1 đa trang**: thanh sub-tab `Bản chính` + `theory_docs` + `+ Thêm trang` (cho mọi người dùng); menu `...` có Sửa nội dung / Đổi tên / Xóa trang (Bản chính luôn còn). `theory_docs` đồng bộ Supabase (cloud thắng khi pull, xóa trang không sống lại).
+- **Markdown**: KaTeX (`remark-math`+`rehype-katex`) và bảng bọc `overflow-x-auto` đã có sẵn trong `MarkdownViewer.tsx`; không đổi `package.json`.
+- AppShell tăng `padding-bottom` để cụm cuộn nhanh không che nút cuối trang.

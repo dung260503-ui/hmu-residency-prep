@@ -6,7 +6,6 @@ export const maxDuration = 120;
 
 const IMAGE_GEN_MODELS = [
   'gemini-3.1-flash-lite-image',
-  'gemini-2.5-flash-image',
   'gemini-3-pro-image',
 ];
 

@@ -19,6 +19,7 @@ import { BSNT_2026_SECTIONS, CCHN_128_SECTIONS } from '@/data/exam_curricula';
 import { buildLessonMetadataContext, formatMetadataPromptBlock } from '@/lib/lessonMetadata';
 import { validateLectureQuality } from '@/lib/lectureValidator';
 import { buildSafeApiHeaders } from '@/lib/clinicalFetch';
+import { DEFAULT_THEORY_MODEL } from '@/lib/geminiModels';
 import {
   DEFAULT_GLOBAL_MASTER_PROMPT,
   computeShortHash,
@@ -134,7 +135,7 @@ export function BatchLectureGenerator() {
     setRunning(true);
 
     const activeGlobalPrompt = (settings.global_master_prompt || DEFAULT_GLOBAL_MASTER_PROMPT).trim();
-    const model = settings.theory_model || 'gemini-2.5-flash';
+    const model = settings.theory_model || DEFAULT_THEORY_MODEL;
     let successCount = 0;
 
     for (const lesson of queue) {
@@ -307,7 +308,7 @@ export function BatchLectureGenerator() {
             </p>
           </div>
           <span className="font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg bg-teal-50 dark:bg-teal-950 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-            Model: {settings.theory_model || 'gemini-2.5-flash'}
+            Model: {settings.theory_model || DEFAULT_THEORY_MODEL}
           </span>
         </div>
 

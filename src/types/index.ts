@@ -159,6 +159,7 @@ export interface CoreLessonEntry {
   block_code: string;
   title: string;
   theory_markdown: string;
+  theory_docs?: TheoryDocTab[];
   clinical_pearls?: string;
   is_custom?: boolean;
   custom_module_name?: string;
@@ -347,6 +348,7 @@ export interface UserSettings {
   lesson_highlights?: Record<string, LessonHighlightItem[]>;
   lesson_clozes?: Record<string, LessonClozeItem[]>;
   hidden_question_ids?: string[];
+  enable_google_search_grounding?: boolean;
 }
 
 export interface AiTutorContext {
