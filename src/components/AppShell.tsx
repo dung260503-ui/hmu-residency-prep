@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
+  ArrowDown,
+  ArrowUp,
   BarChart3,
   BookOpen,
   Cloud,
@@ -143,6 +145,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [bottomNavHidden, setBottomNavHidden] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [quickScroll, setQuickScroll] = useState<{ canTop: boolean; canBottom: boolean }>({
+    canTop: false,
+    canBottom: false,
+  });
+  const [inputFocused, setInputFocused] = useState(false);
   const loadedVersionRef = useRef<string | null>(null);
   const coldResumeRedirectingRef = useRef(false);
   const coldResumeScrollRef = useRef<{ path: string; scrollY: number } | null>(null);
@@ -150,6 +157,145 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setNowMs(Date.now());
   }, []);
+
+  // Real iOS Safari tactile key-press bridge:
+  // 1) Passive touchstart listener unlocks WebKit :active pseudo-class inside scrollable pages
+  // 2) Applies [data-ios-pressed="true"] for ~72ms minimum on crisp taps, cancelling immediately on scroll drag
+  useEffect(() => {
+    const INTERACTIVE_SELECTOR =
+      'button:not(:disabled), [role="button"]:not([aria-disabled="true"]), summary, a[href][class*="rounded-"], label[class*="rounded-"][class*="cursor-pointer"]';
+    let activeEl: HTMLElement | null = null;
+    let startX = 0;
+    let startY = 0;
+    let pressedAt = 0;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearPressed = (immediate = false) => {
+      if (releaseTimer) {
+        clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+      if (!activeEl) return;
+      const elToClear = activeEl;
+      activeEl = null;
+      if (immediate) {
+        elToClear.removeAttribute('data-ios-pressed');
+      } else {
+        const elapsed = performance.now() - pressedAt;
+        const holdMs = Math.max(0, 72 - elapsed);
+        releaseTimer = setTimeout(() => {
+          elToClear.removeAttribute('data-ios-pressed');
+        }, holdMs);
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      const interactive = target?.closest?.(INTERACTIVE_SELECTOR) as HTMLElement | null;
+      if (!interactive) return;
+      if (releaseTimer) {
+        clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+      if (activeEl && activeEl !== interactive) {
+        activeEl.removeAttribute('data-ios-pressed');
+      }
+      activeEl = interactive;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      pressedAt = performance.now();
+      interactive.setAttribute('data-ios-pressed', 'true');
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!activeEl || e.touches.length === 0) return;
+      const dx = Math.abs(e.touches[0].clientX - startX);
+      const dy = Math.abs(e.touches[0].clientY - startY);
+      if (dx > 8 || dy > 8) {
+        clearPressed(true);
+      }
+    };
+
+    const onTouchEnd = () => clearPressed(false);
+    const onTouchCancel = () => clearPressed(true);
+
+    document.addEventListener('touchstart', onTouchStart, { passive: true });
+    document.addEventListener('touchmove', onTouchMove, { passive: true });
+    document.addEventListener('touchend', onTouchEnd, { passive: true });
+    document.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    return () => {
+      clearPressed(true);
+      document.removeEventListener('touchstart', onTouchStart);
+      document.removeEventListener('touchmove', onTouchMove);
+      document.removeEventListener('touchend', onTouchEnd);
+      document.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, []);
+
+  // Track scrollable range for slim ↑ Đầu trang / ↓ Cuối trang capsule & hide automatically when typing in any input
+  useEffect(() => {
+    let rafId: number | null = null;
+    const measureScroll = () => {
+      rafId = null;
+      const docEl = document.documentElement;
+      const maxScroll = docEl.scrollHeight - window.innerHeight;
+      const isLong = maxScroll > 340;
+      const y = window.scrollY;
+      const nextTop = isLong && y > 240;
+      const nextBottom = isLong && maxScroll - y > 240;
+      setQuickScroll((prev) =>
+        prev.canTop === nextTop && prev.canBottom === nextBottom
+          ? prev
+          : { canTop: nextTop, canBottom: nextBottom }
+      );
+    };
+    const scheduleMeasure = () => {
+      if (rafId === null) rafId = requestAnimationFrame(measureScroll);
+    };
+
+    const checkActiveInput = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) {
+        setInputFocused(false);
+        return;
+      }
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) {
+        setInputFocused(true);
+        return;
+      }
+      if (el.tagName === 'INPUT') {
+        const t = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        const nonTyping = ['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'file'];
+        setInputFocused(!nonTyping.includes(t));
+        return;
+      }
+      setInputFocused(false);
+    };
+
+    scheduleMeasure();
+    const t = setTimeout(measureScroll, 180);
+    window.addEventListener('scroll', scheduleMeasure, { passive: true });
+    window.addEventListener('resize', scheduleMeasure, { passive: true });
+    document.addEventListener('focusin', checkActiveInput);
+    document.addEventListener('focusout', checkActiveInput);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && document.body) {
+      ro = new ResizeObserver(scheduleMeasure);
+      ro.observe(document.body);
+    }
+
+    return () => {
+      clearTimeout(t);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
+      document.removeEventListener('focusin', checkActiveInput);
+      document.removeEventListener('focusout', checkActiveInput);
+      ro?.disconnect();
+    };
+  }, [pathname]);
 
   // Lightweight PWA new-version detector (never auto-reloads or interrupts user's work)
   useEffect(() => {
@@ -820,7 +966,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <main
         className={cn(
           'relative z-10 flex-1 min-w-0 flex flex-col',
-          zenMode ? 'lg:pl-0 pb-4' : 'lg:pl-64 pb-24 lg:pb-8'
+          zenMode ? 'lg:pl-0 pb-12' : 'lg:pl-64 pb-28 lg:pb-14'
         )}
       >
         <div
@@ -860,6 +1006,57 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </footer>
         )}
       </main>
+
+      {/* Slim Non-Overlapping Quick-Scroll Capsule (↑ Đầu trang / ↓ Cuối trang)
+          Centered away from right-edge MCQ elimination buttons & Exam 90p button; auto-hides when any input is focused */}
+      {(quickScroll.canTop || quickScroll.canBottom) &&
+        !inputFocused &&
+        !globalSearchOpen &&
+        !labValuesOpen &&
+        !upgradeModalOpen &&
+        !updateAvailable && (
+          <div
+            aria-label="Cuộn nhanh trang"
+            className={cn(
+              'fixed inset-x-0 z-20 flex justify-center pointer-events-none transition-all duration-200',
+              !zenMode && 'lg:pl-64',
+              !zenMode && !bottomNavHidden
+                ? 'bottom-[calc(4.1rem+env(safe-area-inset-bottom))] lg:bottom-3.5'
+                : 'bottom-[max(0.65rem,env(safe-area-inset-bottom))] lg:bottom-3.5'
+            )}
+          >
+            <div className="pointer-events-auto inline-flex items-center h-7 rounded-full border border-slate-200/90 dark:border-slate-700/90 bg-white/92 dark:bg-[#10192d]/92 backdrop-blur-md shadow-md px-1">
+              {quickScroll.canTop && (
+                <button
+                  type="button"
+                  onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                  className="inline-flex items-center gap-1 h-5.5 px-2.5 rounded-full text-[11px] font-semibold text-[#0f3d82] dark:text-[#93c5fd] hover:bg-[#f0f5ff] dark:hover:bg-slate-800/80 cursor-pointer whitespace-nowrap"
+                >
+                  <ArrowUp className="w-3 h-3 shrink-0" />
+                  <span>Đầu trang</span>
+                </button>
+              )}
+              {quickScroll.canTop && quickScroll.canBottom && (
+                <span aria-hidden="true" className="w-px h-3.5 bg-slate-200 dark:bg-slate-700 mx-0.5" />
+              )}
+              {quickScroll.canBottom && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.scrollTo({
+                      top: document.documentElement.scrollHeight,
+                      behavior: 'smooth',
+                    })
+                  }
+                  className="inline-flex items-center gap-1 h-5.5 px-2.5 rounded-full text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-[#0f3d82] dark:hover:text-[#93c5fd] hover:bg-[#f0f5ff] dark:hover:bg-slate-800/80 cursor-pointer whitespace-nowrap"
+                >
+                  <ArrowDown className="w-3 h-3 shrink-0" />
+                  <span>Cuối trang</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Mobile Bottom Navigation Bar (5 clean tabs; auto-hides smoothly when reading down inside a lesson!) */}
       {!zenMode && (

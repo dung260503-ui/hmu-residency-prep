@@ -6,7 +6,7 @@ Nền tảng ôn thi Bác sĩ Nội trú Đại học Y Hà Nội & 128 CCHN Qu�
 - **Core**: Next.js `16.5.2` (App Router), React `19.3.1`, TypeScript `5`.
 - **Styling & UI**: Tailwind CSS `4.3.3` (`@tailwindcss/turbopack`), `lucide-react`, `clsx`, `tailwind-merge`, `recharts`.
 - **Backend & Cloud Sync**: Supabase (`@supabase/supabase-js` `^2.120.1`) — Auth, Realtime Sync, RLS, giới hạn tối đa 2 thiết bị/tài khoản, Offline-first fallback (`localStorage`).
-- **AI & Y văn**: Route Handlers kết nối Gemini (`src/lib/geminiModels.ts`), tra cứu PubMed, OpenFDA/Dược thư & Bedside Workup.
+- **AI & Y văn**: Route Handlers kết nối Gemini (`src/lib/geminiModels.ts` cho Tab 2/3, Lâm sàng & AI Tutor), tra cứu PubMed, OpenFDA/Dược thư & Bedside Workup.
 - **Nội dung học thuật & PWA**: `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `mermaid`, Service Worker (`public/sw.js`, `public/manifest.json`).
 
 ## 2. Design System Hiện Tại (`HMU Heritage`)
@@ -15,6 +15,7 @@ Nền tảng ôn thi Bác sĩ Nội trú Đại học Y Hà Nội & 128 CCHN Qu�
 - **Xanh Navy Y Hà Nội (Primary)**: `--hmu-blue: #0F3D82`, Deep `--hmu-blue-deep: #0B2F66`, Soft `#EEF4FF` (toàn bộ thang `--color-teal-*` được ánh xạ sang HMU Royal Navy).
 - **Đỏ đô / Đỏ son HMU (Accent & Alert)**: `--hmu-red: #B91C1C`, Deep `--hmu-red-deep: #991B1B`, Soft `#FEF2F2`; thanh nhấn thương hiệu `.hmu-heritage-bar` chuyển sắc Navy → Đỏ đô.
 - **Dark Mode (`.dark`)**: Canvas `#09101F`, Surface `#10192D`, Subtle `#16223B`, Border `#1F2F4D`, Text `#F1F5F9` / `#94A3B8`, Primary `#60A5FA` (`#3B82F6`), Alert `#F87171` (`#EF4444`).
+- **Micro-interaction & Điều hướng**: Hiệu ứng lún nút chuẩn iOS Safari (`:active` + `[data-ios-pressed="true"]` trong `globals.css` & `AppShell.tsx`); cụm cuộn nhanh mảnh `↑ Đầu trang` / `↓ Cuối trang` căn giữa đáy, tự ẩn khi focus ô nhập liệu và không che nút gạch loại trừ MCQ hay nút `90p` Phòng Thi.
 
 ### 3 Tầng Typography (`next/font/google`)
 1. **Serif (`--font-serif` / `.font-editorial`)**: `Newsreader` — tiêu đề biên tập học thuật, trích dẫn y văn.
@@ -32,13 +33,13 @@ Nền tảng ôn thi Bác sĩ Nội trú Đại học Y Hà Nội & 128 CCHN Qu�
 ## 3. Đường Dẫn Các File Chính
 - **Layout & Theme**:
   - `src/app/layout.tsx` — Khai báo font 3 tầng, metadata PWA, `AppProvider` & `AppShell`.
-  - `src/app/globals.css` — Token màu Light/Dark, `.hmu-surface`, `.medical-prose`, Cloze/Highlight.
-  - `src/components/AppShell.tsx` — Header, Sidebar desktop, Bottom Bar 5 mục, Sync status, Modals toàn cục.
+  - `src/app/globals.css` — Token màu Light/Dark, `.hmu-surface`, `.medical-prose`, hiệu ứng lún nút iOS, Cloze/Highlight.
+  - `src/components/AppShell.tsx` — Header, Sidebar desktop, Bottom Bar 5 mục, cụm `↑ Đầu trang / ↓ Cuối trang`, Sync status, Modals.
   - `src/context/AppContext.tsx` — State trung tâm, đồng bộ Supabase Realtime, Auth, Theme, Zen Mode.
 - **Routes giao diện (`src/app/`)**:
-  - `page.tsx` (321 bài học), `lessons/[stt]/page.tsx` (Chi tiết bài giảng + MCQ + Case + Atlas).
+  - `page.tsx` (321 bài học), `lessons/[stt]/page.tsx` (Tab 1 đọc & nhập/sửa Markdown nguyên bản 100% + bôi đen Che Cloze/Tô vàng; Tab 2 MCQ/Đ-S; Tab 3 Case LS).
   - `clinical/page.tsx` (Bộ công cụ lâm sàng), `review/page.tsx` (Anki FSRS), `exam/page.tsx` (Phòng thi).
-  - `dashboard/page.tsx` (Tiến độ), `import/page.tsx` (Nhập học liệu), `settings/page.tsx`, `pricing/page.tsx`, `admin/page.tsx`, `legal/page.tsx`.
+  - `dashboard/page.tsx` (Tiến độ), `import/page.tsx` (Nhập học liệu), `settings/page.tsx` (Cloud Sync, Gemini API Key & Model Tab 2/3/Lâm sàng/Tutor, 2 thiết bị, Cá nhân hóa), `pricing/page.tsx`, `admin/page.tsx`, `legal/page.tsx`.
 - **API Routes (`src/app/api/`)**:
   - `ai/` (`generate/`, `generate/stream/`, `generate-visual/`, `review-question/`, `tutor/`).
   - `clinical/` (`workup/`, `drug/`, `pubmed/`), `sources/` (`medical-images/`, `youtube/`), `payment/webhook/`, `version/`.

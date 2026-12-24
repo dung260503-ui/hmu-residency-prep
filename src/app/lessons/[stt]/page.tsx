@@ -22,9 +22,7 @@ import {
   FileText,
   FileUp,
   Flag,
-  Headphones,
   HelpCircle,
-  Image as ImageIcon,
   ImagePlus,
   List,
   Loader2,
@@ -36,10 +34,8 @@ import {
   Plus,
   RotateCcw,
   Save,
-  ShieldCheck,
   Shuffle,
   Sparkles,
-  Square,
   Stethoscope,
   StickyNote,
   Strikethrough,
@@ -56,10 +52,7 @@ import { MarkdownViewer } from '@/components/MarkdownViewer';
 import { QuestionPracticeCard } from '@/components/QuestionPracticeCard';
 import { ClinicalCaseView } from '@/components/ClinicalCaseView';
 import { QuickLessonSwitcher } from '@/components/QuickLessonSwitcher';
-import { NotebookSourcesPanel } from '@/components/NotebookSourcesPanel';
-import { LectureQualityPanel } from '@/components/LectureQualityPanel';
 import { ContentProtection } from '@/components/ContentProtection';
-import { LessonAudioPlayer } from '@/components/LessonAudioPlayer';
 import {
   LessonHighlightToolbar,
   LessonHighlightsDrawer,
@@ -71,15 +64,8 @@ import {
   type LessonHighlightItem,
   type SelectionPayload,
 } from '@/components/LessonHighlightBar';
-import { MedicalVisualAtlas, isVisualAtlasSource } from '@/components/MedicalVisualAtlas';
+import { MedicalVisualAtlas } from '@/components/MedicalVisualAtlas';
 import { isCchn128Lesson, getModuleCodeFromLessonCode, MODULE_MAP } from '@/data/curriculum_meta';
-import { buildLessonMetadataContext, formatMetadataPromptBlock } from '@/lib/lessonMetadata';
-import { validateLectureQuality, type LectureValidationCheck } from '@/lib/lectureValidator';
-import {
-  DEFAULT_GLOBAL_MASTER_PROMPT,
-  computeShortHash,
-  computeSourcesSignature,
-} from '@/lib/saasConfig';
 import type {
   ClinicalCaseQuestion,
   LessonChecklist,
@@ -90,17 +76,7 @@ import type {
 } from '@/types';
 
 type DetailTab = 'theory' | 'quiz' | 'cases';
-type AiActionMode =
-  | 'theory'
-  | 'deep_theory'
-  | 'synthesize_sources'
-  | 'merge_theory'
-  | 'resume_theory'
-  | 'improve_quality'
-  | 'mcq_5'
-  | 'tf_1'
-  | 'case_1'
-  | 'questions';
+type AiActionMode = 'mcq_5' | 'tf_1' | 'case_1' | 'questions';
 type PracticeSubset = 'all' | 'wrong' | 'selected';
 
 function extractHighYieldMarkdown(md: string): string {
@@ -180,7 +156,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [switcherCollapsed, setSwitcherCollapsed] = useState(false);
   const [mobileSwitcherOpen, setMobileSwitcherOpen] = useState(false);
   const [statsCollapsed, setStatsCollapsed] = useState(true);
-  const [toolsTopOpen, setToolsTopOpen] = useState(false);
 
   // Multi-Tab Markdown Documents ("main" or tab id)
   const [activeDocTabId, setActiveDocTabId] = useState<string>('main');
@@ -201,14 +176,11 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [uworldTipDismissed, setUworldTipDismissed] = useState(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
-  // Reading UX upgrades: Font scale, Audio study mode, Visual Atlas studio, Highlights, Cloze Active Recall & Top Progress bar
+  // Reading UX: Font scale, Highlights, Selection-based Cloze Active Recall & Top Progress bar
   const [readingFontScale, setReadingFontScale] = useState<'sm' | 'md' | 'lg' | 'xl'>('md');
-  const [audioPlayerOpen, setAudioPlayerOpen] = useState(false);
-  const [visualStudioOpen, setVisualStudioOpen] = useState(false);
   const [readingProgressPct, setReadingProgressPct] = useState(0);
   const [highlights, setHighlights] = useState<LessonHighlightItem[]>([]);
   const [clozes, setClozes] = useState<LessonClozeItem[]>([]);
-  const [autoClozeActive, setAutoClozeActive] = useState(false);
   const [clozeRevealTick, setClozeRevealTick] = useState<{ mode: 'reveal' | 'hide'; seq: number } | null>(null);
   const [moreToolsOpen, setMoreToolsOpen] = useState(false);
   const moreToolsRef = useRef<HTMLDivElement | null>(null);
@@ -260,30 +232,26 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [sessionWrongIds, setSessionWrongIds] = useState<string[]>([]);
 
-  // Theory Editor Modal state
-  const [editorOpen, setEditorOpen] = useState(false);
+  // Inline Verbatim Markdown Editor state
+  const [markdownEditorOpen, setMarkdownEditorOpen] = useState(false);
   const [draftTheory, setDraftTheory] = useState('');
   const [editorPreview, setEditorPreview] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
+  const markdownEditorRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-save Notes state
   const [notesDraft, setNotesDraft] = useState('');
   const [notesSaveState, setNotesSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // AI generation & SSE Streaming state
+  // AI generation state (Tab 2/3 questions & cases)
   const [aiLoading, setAiLoading] = useState<AiActionMode | null>(null);
-  const [streamingMarkdown, setStreamingMarkdown] = useState<string | null>(null);
-  const [streamingModel, setStreamingModel] = useState<string | null>(null);
-  const streamAbortRef = useRef<AbortController | null>(null);
 
   // Per-lesson reading position memory (remembers exact scrollY, tab, doc tab, and case across visits)
   const LESSON_READING_POS_KEY = 'hmu_lesson_reading_pos_v1';
   const readingHydratedSttRef = useRef<string | null>(null);
   const pendingScrollYRef = useRef<number | null>(null);
   const [readingRestoreTick, setReadingRestoreTick] = useState(0);
-  const [showScrollTopBtn, setShowScrollTopBtn] = useState(false);
-  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(true);
 
   const readLessonReadingPos = (targetStt: string): {
     activeTab?: DetailTab;
@@ -354,10 +322,11 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     if (lesson) {
       setNotesDraft(lesson.user_notes || '');
       setDraftTheory(lesson.theory_markdown || '');
+      setMarkdownEditorOpen(false);
+      setEditorPreview(false);
       setNotesSaveState('idle');
       setHighYieldMode(false);
       setEditingPearls(false);
-      setToolsTopOpen(false);
       setQuizCreatorOpen(false);
       setCaseCreatorOpen(false);
       setShuffleActive(false);
@@ -367,9 +336,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       setSelectedIds([]);
       setQuestionFocusTopic('');
       setSessionWrongIds([]);
-      setAudioPlayerOpen(false);
-      setVisualStudioOpen(false);
-      setAutoClozeActive(false);
       setMoreToolsOpen(false);
       const localHl = loadLessonHighlights(lesson.stt);
       const cloudHl = settings.lesson_highlights?.[lesson.stt] || [];
@@ -479,10 +445,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onScroll = () => {
       const docEl = document.documentElement;
-      const remaining = docEl.scrollHeight - (window.scrollY + window.innerHeight);
-      const isLongPage = docEl.scrollHeight > window.innerHeight + 320;
-      setShowScrollTopBtn(window.scrollY > 260);
-      setShowScrollBottomBtn(isLongPage && remaining > 260);
       const maxScroll = Math.max(1, docEl.scrollHeight - window.innerHeight);
       setReadingProgressPct(Math.min(100, Math.max(0, Math.round((window.scrollY / maxScroll) * 100))));
       if (pendingScrollYRef.current !== null) return;
@@ -662,12 +624,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     return theoryDocs.find((d) => d.id === activeDocTabId)?.content || '';
   }, [lesson, activeDocTabId, theoryDocs]);
 
-  const validLessonCodes = useMemo(
-    () => new Set(lessons.map((l) => l.lesson_code)),
-    [lessons]
-  );
-
-  const displayedMarkdown = streamingMarkdown !== null ? streamingMarkdown : activeDocContent;
+  const displayedMarkdown = activeDocContent;
 
   const highYieldMarkdown = useMemo(
     () => (displayedMarkdown ? extractHighYieldMarkdown(displayedMarkdown) : ''),
@@ -753,8 +710,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const nextStt = lessonIdx >= 0 && lessonIdx < lessons.length - 1 ? lessons[lessonIdx + 1].stt : null;
   const hasTheory = displayedMarkdown.trim().length > 0;
   const totalQuizCount = mcqQuestions.length + tfQuestions.length;
-  const refSources = (lesson.sources || []).filter((s) => !isVisualAtlasSource(s));
-  const visualCount = (lesson.sources || []).length - refSources.length;
 
   const theoryWordCount = hasTheory
     ? displayedMarkdown.replace(/```[\s\S]*?```/g, '').trim().split(/\s+/).filter(Boolean).length
@@ -841,23 +796,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     });
   };
 
-  // Explicit Prompt/Source Change Guard (NEVER auto-overwrites existing lecture!)
-  const effectivePromptText = (
-    lesson.use_custom_prompt
-      ? lesson.custom_prompt || settings.global_master_prompt || DEFAULT_GLOBAL_MASTER_PROMPT
-      : settings.global_master_prompt || DEFAULT_GLOBAL_MASTER_PROMPT
-  ).trim();
-  const currentPromptHash = computeShortHash(effectivePromptText);
-  const currentSourcesSig = computeSourcesSignature(refSources);
-  // Only trigger Prompt/Source changed notice when the lesson actually has a recorded baseline hash/signature that differs!
-  const hasPromptOrSourceChanged =
-    activeDocTabId === 'main' &&
-    lesson.theory_markdown.trim().length > 0 &&
-    ((Boolean(lesson.last_generated_prompt_hash) &&
-      lesson.last_generated_prompt_hash !== currentPromptHash) ||
-      (lesson.last_generated_sources_sig !== undefined &&
-        lesson.last_generated_sources_sig !== currentSourcesSig));
-
   const toggleSelectForRedo = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -929,7 +867,48 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     }, 650);
   };
 
+  const isCoreReadOnlyMain =
+    !isAdmin &&
+    activeDocTabId === 'main' &&
+    (Boolean(lesson.is_core) || Boolean(lesson.core_locked) || !lesson.is_custom);
+
+  const openInlineMarkdownEditor = () => {
+    setDraftTheory(activeDocContent);
+    setEditorPreview(false);
+    setMarkdownEditorOpen(true);
+    setTimeout(() => {
+      markdownEditorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  // Saves Markdown 100% verbatim without adding, stripping, or altering a single character
   const handleSaveTheory = async () => {
+    if (isCoreReadOnlyMain) {
+      const personalTabId = `personal-md-${lesson.stt}`;
+      const existingPersonal = theoryDocs.find((d) => d.id === personalTabId);
+      const nextDocs: TheoryDocTab[] = existingPersonal
+        ? theoryDocs.map((d) =>
+            d.id === personalTabId
+              ? { ...d, content: draftTheory, updated_at: new Date().toISOString() }
+              : d
+          )
+        : [
+            ...theoryDocs,
+            {
+              id: personalTabId,
+              title: 'Bản riêng của tôi',
+              content: draftTheory,
+              updated_at: new Date().toISOString(),
+            },
+          ];
+      await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
+      setActiveDocTabId(personalTabId);
+      setMarkdownEditorOpen(false);
+      setEditorPreview(false);
+      showToast('Đã lưu nguyên bản 100% vào tab "Bản riêng của tôi"!', 'success');
+      return;
+    }
+
     if (activeDocTabId === 'main') {
       await updateLessonTheory(lesson.stt, draftTheory);
     } else {
@@ -938,8 +917,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       );
       await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
     }
-    setEditorOpen(false);
-    showToast('Đã lưu nội dung tài liệu Markdown.', 'success');
+    setMarkdownEditorOpen(false);
+    setEditorPreview(false);
+    showToast('Đã lưu bài giảng Markdown nguyên bản 100%!', 'success');
   };
 
   const handleAddDocTab = async () => {
@@ -947,11 +927,12 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     const newTab: TheoryDocTab = {
       id: generateId('doc'),
       title,
-      content: `# ${title}\n\n`,
+      content: '',
       updated_at: new Date().toISOString(),
     };
     await updateLessonPatch(lesson.stt, { theory_docs: [...theoryDocs, newTab] });
     setActiveDocTabId(newTab.id);
+    setDraftTheory('');
     setNewDocTabTitle('');
     setAddingDocTab(false);
     showToast(`Đã tạo tab tài liệu "${title}".`, 'success');
@@ -972,476 +953,12 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       const url = await uploadMedicalImage(file, user?.id);
       const snippet = `\n\n![${file.name.replace(/\.[^.]+$/, '')}](${url})\n`;
       setDraftTheory((prev) => prev + snippet);
-      showToast('Đã chèn hình ảnh vào bài lý thuyết!', 'success');
+      showToast('Đã chèn hình ảnh vào khung Markdown!', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi tải ảnh lên.', 'error');
     } finally {
       setUploadingImg(false);
       e.target.value = '';
-    }
-  };
-
-  const handleCancelTheoryStream = () => {
-    if (streamAbortRef.current) {
-      streamAbortRef.current.abort();
-      streamAbortRef.current = null;
-    }
-  };
-
-  const isCoreReadOnlyMain =
-    !isAdmin &&
-    activeDocTabId === 'main' &&
-    (Boolean(lesson.is_core) || Boolean(lesson.core_locked) || !lesson.is_custom);
-
-  const persistTabMarkdown = async (
-    markdown: string,
-    stampPromptHash: boolean
-  ) => {
-    if (isCoreReadOnlyMain) {
-      // Append-only for Students: never overwrite Admin's Core main lecture; save into Student's own personal tab!
-      const personalTabId = `personal-ai-${lesson.stt}`;
-      const existingPersonal = theoryDocs.find((d) => d.id === personalTabId);
-      const nextDocs: TheoryDocTab[] = existingPersonal
-        ? theoryDocs.map((d) =>
-            d.id === personalTabId
-              ? { ...d, content: markdown, updated_at: new Date().toISOString() }
-              : d
-          )
-        : [
-            ...theoryDocs,
-            {
-              id: personalTabId,
-              title: 'Tài liệu bổ sung của tôi',
-              content: markdown,
-              updated_at: new Date().toISOString(),
-            },
-          ];
-      await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
-      setActiveDocTabId(personalTabId);
-      return;
-    }
-
-    if (activeDocTabId === 'main') {
-      await updateLessonPatch(lesson.stt, {
-        theory_markdown: markdown,
-        ...(stampPromptHash
-          ? {
-              last_generated_prompt_hash: currentPromptHash,
-              last_generated_sources_sig: currentSourcesSig,
-            }
-          : {}),
-      });
-    } else {
-      const nextDocs = theoryDocs.map((d) =>
-        d.id === activeDocTabId ? { ...d, content: markdown, updated_at: new Date().toISOString() } : d
-      );
-      await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
-    }
-  };
-
-  const handleAiTheorySynthesis = async (
-    mode: 'synthesize_sources' | 'deep_theory' | 'merge_theory' | 'resume_theory',
-    mergeDraft?: string
-  ) => {
-    if (aiLoading !== null) return;
-    if (!consumeAiQuota()) return;
-
-    const abortController = new AbortController();
-    streamAbortRef.current = abortController;
-    setAiLoading(mode);
-
-    const basePrefix = mode === 'resume_theory' ? activeDocContent.trimEnd() + '\n\n' : '';
-    let accumulated = basePrefix;
-    let lastAutosaveAt = Date.now();
-    let finishReason = 'STOP';
-    let receivedAnyDelta = false;
-    const MAX_AUTO_PASSES = 3;
-
-    setStreamingMarkdown(basePrefix);
-    setStreamingModel(settings.theory_model || 'gemini-2.5-flash');
-
-    const streamOnePass = async (
-      passMode: 'synthesize_sources' | 'deep_theory' | 'merge_theory' | 'resume_theory',
-      resumeText: string
-    ): Promise<{ gotDelta: boolean; passFinishReason: string }> => {
-      const metadataBlock = formatMetadataPromptBlock(
-        buildLessonMetadataContext(lesson, lessons)
-      );
-
-      const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
-      const res = await fetch('/api/ai/generate/stream', {
-        method: 'POST',
-        headers: safeHeaders,
-        body: JSON.stringify({
-          mode: passMode,
-          lesson: {
-            stt: lesson.stt,
-            lesson_code: lesson.lesson_code,
-            block_code: lesson.block_code,
-            title: lesson.title,
-            theory_markdown: passMode === 'resume_theory' ? resumeText : activeDocContent,
-          },
-          metadata_block: metadataBlock,
-          sources: refSources,
-          active_prompt: effectivePromptText,
-          merge_draft: passMode === 'merge_theory' ? mergeDraft || '' : '',
-          resume_from: passMode === 'resume_theory' ? resumeText : '',
-          model: settings.theory_model || 'gemini-2.5-flash',
-        }),
-        signal: abortController.signal,
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(errData.error || 'Gemini API báo lỗi khi mở luồng Streaming.');
-      }
-
-      if (!res.body) {
-        throw new Error('Trình duyệt không nhận được luồng stream từ server.');
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let passGotDelta = false;
-      let passFinishReason = 'STOP';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-
-        const frames = sseBuffer.split('\n\n');
-        sseBuffer = frames.pop() ?? '';
-
-        for (const frame of frames) {
-          const line = frame
-            .split('\n')
-            .find((l) => l.trim().startsWith('data:'));
-          if (!line) continue;
-          const rawJson = line.trim().slice(5).trim();
-          if (!rawJson) continue;
-
-          try {
-            const evt = JSON.parse(rawJson);
-            if (evt.meta?.model) {
-              setStreamingModel(String(evt.meta.model));
-            }
-            if (evt.error) {
-              throw new Error(String(evt.error));
-            }
-            if (typeof evt.delta === 'string' && evt.delta.length > 0) {
-              passGotDelta = true;
-              receivedAnyDelta = true;
-              accumulated += evt.delta;
-              setStreamingMarkdown(accumulated);
-
-              // Continuous autosave every ~2s so partial work is never lost
-              if (Date.now() - lastAutosaveAt > 2000) {
-                lastAutosaveAt = Date.now();
-                persistTabMarkdown(accumulated, false).catch(() => {});
-              }
-            }
-            if (evt.done) {
-              passFinishReason = String(evt.finishReason || 'STOP');
-            }
-          } catch (parseErr) {
-            if (parseErr instanceof Error && parseErr.message && !parseErr.message.includes('JSON')) {
-              throw parseErr;
-            }
-          }
-        }
-      }
-
-      return { gotDelta: passGotDelta, passFinishReason };
-    };
-
-    try {
-      let transientRetries = 0;
-      for (let pass = 1; pass <= MAX_AUTO_PASSES; pass++) {
-        const passMode = pass === 1 && !receivedAnyDelta ? mode : 'resume_theory';
-        if (pass > 1) {
-          setStreamingModel(`${settings.theory_model || 'gemini-2.5-flash'} · Tự nối tiếp chặng ${pass}/${MAX_AUTO_PASSES}`);
-          accumulated = accumulated.trimEnd() + '\n\n';
-        }
-
-        let gotDelta = false;
-        let passFinishReason = 'STOP';
-        try {
-          const result = await streamOnePass(passMode, accumulated);
-          gotDelta = result.gotDelta;
-          passFinishReason = result.passFinishReason;
-        } catch (passErr) {
-          const msg = passErr instanceof Error ? passErr.message : '';
-          const isFatal =
-            (passErr instanceof Error && passErr.name === 'AbortError') ||
-            /API_KEY|hạn mức|không hợp lệ|thu hồi|Billing/i.test(msg);
-          if (isFatal || transientRetries >= 2) {
-            throw passErr;
-          }
-          transientRetries += 1;
-          setStreamingModel(`Tự kết nối lại (${transientRetries}/2)...`);
-          await new Promise((r) => setTimeout(r, 900));
-          pass -= 1;
-          continue;
-        }
-        finishReason = passFinishReason;
-
-        if (!gotDelta || abortController.signal.aborted) break;
-
-        const trimmedAcc = accumulated.trim();
-        const fenceCount = (trimmedAcc.match(/```/g) || []).length;
-        const hasUnclosedFence = fenceCount % 2 !== 0;
-        const hasRefSection = /#{1,3}\s*(phần\s*7|tài liệu tham khảo)/i.test(trimmedAcc);
-        const endsCleanly = /[.!?。)\]"'”*`|:]$/.test(trimmedAcc);
-        const needsAutoContinue =
-          passFinishReason === 'MAX_TOKENS' ||
-          hasUnclosedFence ||
-          (!hasRefSection && !endsCleanly && trimmedAcc.length > 1000);
-
-        if (!needsAutoContinue) break;
-      }
-
-      if (receivedAnyDelta) {
-        const cleaned = accumulated
-          .replace(/^```(?:markdown)?\s*/i, '')
-          .replace(/\s*```$/, '')
-          .trim();
-        await persistTabMarkdown(cleaned, true);
-        setDraftTheory(cleaned);
-
-        if (finishReason === 'MAX_TOKENS') {
-          showToast(
-            'Bài giảng rất dài và đã tự động nối tiếp 3 chặng — đã lưu toàn bộ nội dung!',
-            'info'
-          );
-        } else {
-          showToast(
-            mode === 'resume_theory'
-              ? 'Đã viết nối tiếp hoàn chỉnh 100% bài giảng!'
-              : mode === 'synthesize_sources'
-                ? 'AI đã tổng hợp trọn bộ bài giảng từ kho nguồn trong 1 chạm!'
-                : mode === 'merge_theory'
-                  ? 'AI đã cập nhật & gộp kiến thức mới thành công!'
-                  : 'AI đã biên soạn trọn vẹn 100% bài giảng trong 1 chạm!',
-            'success'
-          );
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        if (receivedAnyDelta && accumulated.trim()) {
-          await persistTabMarkdown(accumulated.trim(), true);
-          setDraftTheory(accumulated.trim());
-        }
-        showToast('Đã dừng stream và giữ nguyên phần bài giảng đã viết.', 'info');
-      } else {
-        if (receivedAnyDelta && accumulated.trim()) {
-          await persistTabMarkdown(accumulated.trim(), false);
-          setDraftTheory(accumulated.trim());
-          showToast(
-            `Mất kết nối giữa chừng (${err instanceof Error ? err.message : 'lỗi mạng'}). Đã tự lưu phần đã viết!`,
-            'error'
-          );
-        } else {
-          showToast(err instanceof Error ? err.message : 'Không thể tạo lý thuyết bằng AI.', 'error');
-        }
-      }
-    } finally {
-      streamAbortRef.current = null;
-      setStreamingMarkdown(null);
-      setStreamingModel(null);
-      setAiLoading(null);
-    }
-  };
-
-  // Surgical 1-click improvement to 100%: preserves 100% of existing lecture, fixes metadata deterministically first,
-  // then asks AI to write ONLY the exact missing/failing criteria and cleanly splices them before Part 7 References!
-  const handleImproveTo100 = async (issues: LectureValidationCheck[]) => {
-    if (aiLoading !== null || issues.length === 0) return;
-
-    // Phase 1: Instant 0-token deterministic fixes (Block mentions, fabricated Mxx.yy codes, missing STT/Mxx.yy header)
-    let baseMd = activeDocContent;
-    let deterministicFixed = false;
-
-    const metaIssue = issues.find((i) => i.id === 'metadata-fidelity');
-    if (metaIssue) {
-      // Remove stray Block code lines/phrases in the opening section
-      const head = baseMd.slice(0, 1800);
-      const tail = baseMd.slice(1800);
-      const cleanedHead = head
-        .replace(/[^\n]*\b(mã\s*block|block\s*\d{2}\.\d{2})\b[^\n]*\n?/gi, '')
-        .replace(/\n{3,}/g, '\n\n');
-      if (cleanedHead !== head) {
-        baseMd = cleanedHead + tail;
-        deterministicFixed = true;
-      }
-
-      // Neutralize fabricated Mxx.yy codes not in the real 321-lesson DB
-      const replacedFabricated = baseMd.replace(/\bM\d{2}\.\d{2}\b/gi, (match) => {
-        const up = match.toUpperCase();
-        if (validLessonCodes.has(up) || up === lesson.lesson_code.toUpperCase()) return match;
-        deterministicFixed = true;
-        return '(chuyên đề liên quan)';
-      });
-      baseMd = replacedFabricated;
-
-      // Ensure STT and Mxx.yy appear cleanly near the top if missing
-      const hasStt = baseMd.includes(lesson.stt) || baseMd.includes(String(parseInt(lesson.stt, 10)));
-      const hasCode = baseMd.toUpperCase().includes(lesson.lesson_code.toUpperCase());
-      if (!hasStt || !hasCode) {
-        const badgeLine = `> **Định vị chương trình:** STT **${lesson.stt}** · Mã bài **${lesson.lesson_code}** — ${lesson.title}\n\n`;
-        baseMd = baseMd.startsWith('# ')
-          ? baseMd.replace(/^(# [^\n]+\n+)/, `$1${badgeLine}`)
-          : `${badgeLine}${baseMd}`;
-        deterministicFixed = true;
-      }
-    }
-
-    const postPhase1Report = validateLectureQuality(baseMd, lesson, validLessonCodes);
-    const remainingIssues = postPhase1Report.checks.filter(
-      (c) => c.status === 'fail' || c.status === 'warning'
-    );
-
-    if (remainingIssues.length === 0) {
-      await persistTabMarkdown(baseMd, true);
-      setDraftTheory(baseMd);
-      showToast('Đã tự chuẩn hóa bài giảng lên Đạt chuẩn 100% (tốn 0 token AI)!', 'success');
-      return;
-    }
-
-    if (deterministicFixed) {
-      await persistTabMarkdown(baseMd, false);
-      setDraftTheory(baseMd);
-    }
-
-    // Phase 2: Stream ONLY the exact missing/failing items from AI and splice seamlessly into baseMd!
-    if (!consumeAiQuota()) return;
-
-    const abortController = new AbortController();
-    streamAbortRef.current = abortController;
-    setAiLoading('improve_quality');
-    setStreamingModel(`${settings.theory_model || 'gemini-2.5-flash'} · Bổ sung ${remainingIssues.length} mục đạt 100%`);
-
-    const spliceSupplement = (original: string, supplement: string): string => {
-      const cleanSup = supplement
-        .replace(/^```(?:markdown)?\s*/i, '')
-        .replace(/\s*```$/, '')
-        .trim();
-      if (!cleanSup) return original;
-
-      const supAddsRefsOnly =
-        /^#{1,3}\s*(phần\s*7|tài liệu tham khảo)/i.test(cleanSup) &&
-        !/^#{1,3}\s*(phần\s*[1-6]|chẩn đoán phân biệt|[a-h]\.)/im.test(cleanSup);
-
-      const refMatch = original.match(/\n(#{1,3}\s*(?:phần\s*7|7\.\s*tài liệu tham khảo|tài liệu tham khảo)[^\n]*)/i);
-      if (refMatch && refMatch.index !== undefined && !supAddsRefsOnly) {
-        const beforeRef = original.slice(0, refMatch.index).trimEnd();
-        const refAndAfter = original.slice(refMatch.index).trimStart();
-        return `${beforeRef}\n\n---\n\n${cleanSup}\n\n---\n\n${refAndAfter}`;
-      }
-      return `${original.trimEnd()}\n\n---\n\n${cleanSup}`;
-    };
-
-    let supplementAcc = '';
-    setStreamingMarkdown(baseMd + '\n\n---\n\n*Đang AI bổ sung các tiêu chí còn thiếu...*');
-
-    try {
-      const metadataBlock = formatMetadataPromptBlock(
-        buildLessonMetadataContext(lesson, lessons)
-      );
-      const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
-      const res = await fetch('/api/ai/generate/stream', {
-        method: 'POST',
-        headers: safeHeaders,
-        body: JSON.stringify({
-          mode: 'improve_quality',
-          lesson: {
-            stt: lesson.stt,
-            lesson_code: lesson.lesson_code,
-            block_code: lesson.block_code,
-            title: lesson.title,
-            theory_markdown: baseMd,
-          },
-          metadata_block: metadataBlock,
-          sources: refSources,
-          active_prompt: effectivePromptText,
-          issues_to_fix: remainingIssues.map(
-            (chk) => `[${chk.category}] ${chk.label}: ${chk.detail}`
-          ),
-          model: settings.theory_model || 'gemini-2.5-flash',
-        }),
-        signal: abortController.signal,
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(errData.error || 'Gemini API báo lỗi khi bổ sung bài giảng.');
-      }
-      if (!res.body) throw new Error('Không nhận được luồng stream từ server.');
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-        const frames = sseBuffer.split('\n\n');
-        sseBuffer = frames.pop() ?? '';
-
-        for (const frame of frames) {
-          const line = frame
-            .split('\n')
-            .find((l) => l.trim().startsWith('data:'));
-          if (!line) continue;
-          const rawJson = line.trim().slice(5).trim();
-          if (!rawJson) continue;
-          try {
-            const evt = JSON.parse(rawJson);
-            if (evt.meta?.model) {
-              setStreamingModel(`${String(evt.meta.model)} · Bổ sung đạt 100%`);
-            }
-            if (evt.error) throw new Error(String(evt.error));
-            if (typeof evt.delta === 'string' && evt.delta.length > 0) {
-              supplementAcc += evt.delta;
-              setStreamingMarkdown(spliceSupplement(baseMd, supplementAcc));
-            }
-          } catch (parseErr) {
-            if (parseErr instanceof Error && parseErr.message && !parseErr.message.includes('JSON')) {
-              throw parseErr;
-            }
-          }
-        }
-      }
-
-      if (supplementAcc.trim()) {
-        const finalMerged = spliceSupplement(baseMd, supplementAcc);
-        await persistTabMarkdown(finalMerged, true);
-        setDraftTheory(finalMerged);
-        const finalReport = validateLectureQuality(finalMerged, lesson, validLessonCodes);
-        showToast(
-          finalReport.score >= 100
-            ? 'Hoàn hảo! AI đã bổ sung đúng mục thiếu — bài giảng Đạt chuẩn 100%!'
-            : `Đã bổ sung xong các mục thiếu — điểm kiểm định tăng lên ${finalReport.score}%!`,
-          'success'
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        showToast('Đã dừng bổ sung — bài giảng gốc vẫn giữ nguyên 100%.', 'info');
-      } else {
-        showToast(
-          err instanceof Error ? err.message : 'Không thể bổ sung tự động lúc này.',
-          'error'
-        );
-      }
-    } finally {
-      streamAbortRef.current = null;
-      setStreamingMarkdown(null);
-      setStreamingModel(null);
-      setAiLoading(null);
     }
   };
 
@@ -1990,66 +1507,20 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
         {/* ============================================================ */}
         {/* TAB 1: CONTENT-FIRST READING LAYOUT (Bài học lên đầu ngay!)   */}
         {/* ============================================================ */}
-        {activeTab === 'theory' && (() => {
-          const showToolsAtTop = !hasTheory || toolsTopOpen || hasPromptOrSourceChanged;
-          const renderAiAndQualityTools = () => (
-            <div className="space-y-3">
-              {!zenMode && (
-                <NotebookSourcesPanel
-                  lesson={lesson}
-                  aiLoading={aiLoading}
-                  hasPromptOrSourceChanged={hasPromptOrSourceChanged}
-                  onCancelStream={handleCancelTheoryStream}
-                  onRunSynthesis={handleAiTheorySynthesis}
-                />
-              )}
-              {hasTheory && !zenMode && streamingMarkdown === null && (
-                <LectureQualityPanel
-                  markdown={activeDocContent}
-                  lesson={lesson}
-                  validLessonCodes={validLessonCodes}
-                  isStreaming={false}
-                  onResume={() => handleAiTheorySynthesis('resume_theory')}
-                  onImproveTo100={handleImproveTo100}
-                />
-              )}
-            </div>
-          );
-
-          return (
+        {activeTab === 'theory' && (
           <div className="space-y-4">
-            {/* Live Streaming Progress Banner (always visible at top while AI is actively writing) */}
-            {streamingMarkdown !== null && (
-              <div className="rounded-2xl border border-[#0f3d82]/30 dark:border-teal-800 bg-[#f0f5ff] dark:bg-teal-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#0f3d82] dark:text-teal-200">
-                  <Loader2 className="w-4 h-4 animate-spin text-[#0f3d82] dark:text-teal-400" />
-                  <span>
-                    Đang stream bài giảng Clinical Reasoning ({streamingModel || 'gemini-2.5-flash'}) ·{' '}
-                    <strong className="font-mono tabular-nums">
-                      {streamingMarkdown.trim() ? streamingMarkdown.trim().split(/\s+/).length.toLocaleString('vi-VN') : 0} từ
-                    </strong>{' '}
-                    · Tự động lưu Cloud liên tục
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCancelTheoryStream}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#b91c1c] hover:bg-[#991b1b] text-white text-xs font-bold cursor-pointer"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                  Dừng (giữ phần đã viết)
-                </button>
-              </div>
-            )}
-
-            {/* Slim 1-Row Reading Action Toolbar (keeps lecture immediately visible on Screen 1!) */}
+            {/* Slim 1-Row Reading Action Toolbar */}
             <div className="flex items-center justify-between gap-1.5 pb-0.5 relative">
               {/* Multi-Tab Document Tabs (only show 'Bài chính' pill when extra tabs exist!) */}
               <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
                 {theoryDocs.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setActiveDocTabId('main')}
+                    onClick={() => {
+                      setActiveDocTabId('main');
+                      setDraftTheory(lesson.theory_markdown || '');
+                      setEditorPreview(false);
+                    }}
                     className={cn(
                       'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors',
                       activeDocTabId === 'main'
@@ -2073,7 +1544,11 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   >
                     <button
                       type="button"
-                      onClick={() => setActiveDocTabId(doc.id)}
+                      onClick={() => {
+                        setActiveDocTabId(doc.id);
+                        setDraftTheory(doc.content || '');
+                        setEditorPreview(false);
+                      }}
                       className="px-2.5 h-full text-xs font-semibold cursor-pointer whitespace-nowrap"
                     >
                       {doc.title}
@@ -2129,103 +1604,31 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                 )}
               </div>
 
-              {/* Decluttered Right Action Pills: Hình, Nghe, Che chữ, AI + compact '⋯' Menu */}
+              {/* Clean Right Controls: Nhập / Sửa Markdown + compact '⋯' Reading Options */}
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  id="btn-toggle-visual-studio"
-                  type="button"
-                  onClick={() => setVisualStudioOpen((v) => !v)}
-                  title="Hình minh họa y khoa (Atlas 0 token / AI Vẽ sơ đồ / Che nhãn giải phẫu)"
-                  className={cn(
-                    'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer',
-                    visualStudioOpen
-                      ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
-                      : 'border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300 hover:border-sky-400'
-                  )}
-                >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                  <span>Hình</span>
-                  {visualCount > 0 && (
-                    <span
-                      className={cn(
-                        'font-mono text-[10px] px-1 rounded',
-                        visualStudioOpen
-                          ? 'bg-white/20 text-white'
-                          : 'bg-sky-200/80 dark:bg-sky-900 text-sky-900 dark:text-sky-200'
-                      )}
-                    >
-                      {visualCount}
-                    </span>
-                  )}
-                </button>
-
-                {hasTheory && (
+                {!zenMode && hasTheory && (
                   <button
-                    id="btn-toggle-audio-player"
+                    id="btn-toggle-markdown-editor"
                     type="button"
-                    onClick={() => setAudioPlayerOpen((v) => !v)}
-                    title="Nghe giảng Audio (0 token AI, có chế độ Tóm tắt trọng tâm)"
+                    onClick={() => {
+                      if (markdownEditorOpen) {
+                        setMarkdownEditorOpen(false);
+                      } else {
+                        openInlineMarkdownEditor();
+                      }
+                    }}
                     className={cn(
                       'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer',
-                      audioPlayerOpen
-                        ? 'bg-emerald-600 border-emerald-600 text-white'
-                        : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:border-emerald-400'
-                    )}
-                  >
-                    <Headphones className="w-3.5 h-3.5" />
-                    <span>Nghe</span>
-                  </button>
-                )}
-
-                {hasTheory && (
-                  <button
-                    id="btn-toggle-auto-cloze"
-                    type="button"
-                    onClick={() => setAutoClozeActive((v) => !v)}
-                    title="Chế độ Che chữ Tự truy hồi (che toàn bộ từ khóa in đậm; cũng có thể bôi đen bất kỳ đoạn nào để chọn Che Cloze riêng)"
-                    className={cn(
-                      'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer',
-                      autoClozeActive
-                        ? 'bg-[#b91c1c] border-[#b91c1c] text-white'
-                        : 'border-rose-200 dark:border-rose-900/70 bg-rose-50/60 dark:bg-rose-950/35 text-[#b91c1c] dark:text-rose-300 hover:border-rose-400'
-                    )}
-                  >
-                    <EyeOff className="w-3.5 h-3.5" />
-                    <span>Che chữ</span>
-                    {clozes.length > 0 && (
-                      <span
-                        className={cn(
-                          'font-mono text-[10px] px-1 rounded',
-                          autoClozeActive
-                            ? 'bg-white/20 text-white'
-                            : 'bg-rose-200/80 dark:bg-rose-900 text-rose-900 dark:text-rose-200'
-                        )}
-                      >
-                        {clozes.length}
-                      </span>
-                    )}
-                  </button>
-                )}
-
-                {hasTheory && !zenMode && (
-                  <button
-                    id="btn-toggle-top-ai-tools"
-                    type="button"
-                    onClick={() => setToolsTopOpen((v) => !v)}
-                    className={cn(
-                      'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer',
-                      toolsTopOpen
+                      markdownEditorOpen
                         ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
-                        : 'border-[#0f3d82]/25 dark:border-teal-800 bg-[#f0f5ff] dark:bg-teal-950/50 text-[#0f3d82] dark:text-teal-200 hover:bg-[#e1ecfe]'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-[#0f3d82]'
                     )}
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Công cụ AI</span>
-                    <span className="sm:hidden">AI</span>
+                    <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-[#93c5fd]" />
+                    <span>{isCoreReadOnlyMain ? 'Thêm bản riêng' : 'Nhập / Sửa Markdown'}</span>
                   </button>
                 )}
 
-                {/* Compact '⋯' Secondary Reading Options Popover (Cỡ chữ, Cấp tốc High-Yield, Sửa Markdown) */}
                 <div ref={moreToolsRef} className="relative">
                   <button
                     id="btn-more-reading-tools"
@@ -2301,42 +1704,30 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                         </button>
                       )}
 
-                      {isCoreReadOnlyMain ? (
-                        <div className="px-2.5 py-2 rounded-xl bg-[#0f3d82]/5 dark:bg-[#0f3d82]/20 text-[11px] font-semibold text-[#0f3d82] dark:text-[#93c5fd]">
-                          🔒 Bản cứng Chuẩn HMU (bấm + Tab để viết thêm bản riêng)
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDraftTheory(activeDocContent || '');
-                            setEditorPreview(false);
-                            setEditorOpen(true);
-                            setMoreToolsOpen(false);
-                          }}
-                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
-                          Chỉnh sửa Markdown / Dán bài
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreToolsOpen(false);
+                          openInlineMarkdownEditor();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
+                        {isCoreReadOnlyMain ? 'Thêm bản Markdown riêng' : 'Nhập / Sửa bài giảng Markdown'}
+                      </button>
                     </div>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Active Recall Cloze Control Strip (visible whenever Auto-Cloze is ON or user has Custom Clozes) */}
-            {hasTheory && (autoClozeActive || clozes.length > 0) && (
+            {/* Active Recall Cloze Control Strip (for user-selected Custom Clozes created by highlighting text) */}
+            {hasTheory && clozes.length > 0 && (
               <div className="rounded-xl border border-[#0f3d82]/20 dark:border-blue-800/70 bg-[#f5f8ff] dark:bg-blue-950/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
                   <EyeOff className="w-3.5 h-3.5 text-[#b91c1c] dark:text-rose-400 shrink-0" />
                   <span>
-                    <strong>Tự truy hồi Cloze:</strong>{' '}
-                    {autoClozeActive
-                      ? 'Đang che toàn bộ từ khóa in đậm'
-                      : `Đang che ${clozes.length} đoạn bạn tự chọn`}
-                    {' · '}Chạm vào từng ô che để lật đáp án (hoặc bôi đen đoạn mới → <strong>Che Cloze</strong>).
+                    <strong>Tự truy hồi Cloze:</strong> Đang che {clozes.length} đoạn bạn tự chọn · Chạm vào từng ô che để lật đáp án (hoặc bôi đen đoạn mới → <strong>Che Cloze</strong>).
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -2360,108 +1751,40 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               </div>
             )}
 
-            {/* Audio Study Mode Player (0-token Vietnamese Web Speech API) */}
-            {hasTheory && (
-              <LessonAudioPlayer
-                open={audioPlayerOpen}
-                onClose={() => setAudioPlayerOpen(false)}
-                title={`${lesson.stt} · ${lesson.title}`}
-                markdown={highYieldMode ? highYieldMarkdown : displayedMarkdown}
-              />
-            )}
-
-            {/* AMBOSS-Style Medical Visual Atlas Strip + 3-Tab Studio Drawer (Zero disruption to existing lectures/prompts!) */}
+            {/* Existing Saved Illustrations Gallery Strip (only renders if lesson already has saved visuals) */}
             <MedicalVisualAtlas
               lesson={lesson}
-              studioOpen={visualStudioOpen}
-              onCloseStudio={() => setVisualStudioOpen(false)}
+              studioOpen={false}
+              onCloseStudio={() => {}}
               canEditContent={!isCoreReadOnlyMain}
-              onInsertMarkdownImage={
-                !isCoreReadOnlyMain
-                  ? async (snippet) => {
-                      const nextMd = `${(activeDocContent || '').trimEnd()}${snippet}`;
-                      await persistTabMarkdown(nextMd, false);
-                    }
-                  : undefined
-              }
             />
 
-            {/* On-Demand Top Tools Drawer (only opens at top if user clicks "AI & Công cụ", or lesson is empty, or prompt changed!) */}
-            {showToolsAtTop && renderAiAndQualityTools()}
-
-            {/* MAIN CONTENT FIRST: Protected Theory Content Card */}
-            <ContentProtection
-              label={`Lý thuyết STT ${lesson.stt}`}
-              className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 shadow-xs"
-            >
-              {hasTheory ? (
-                <div
-                  ref={theoryProseRef}
-                  className={cn(
-                    `reading-scale-${readingFontScale}`,
-                    autoClozeActive && 'hmu-auto-cloze-active'
-                  )}
-                >
+            {/* MAIN CONTENT: Protected Verbatim Theory Content Card */}
+            {hasTheory && (
+              <ContentProtection
+                label={`Lý thuyết STT ${lesson.stt}`}
+                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 shadow-xs"
+              >
+                <div ref={theoryProseRef} className={`reading-scale-${readingFontScale}`}>
                   <MarkdownViewer
                     content={highYieldMode ? highYieldMarkdown : displayedMarkdown}
-                    showToc={!highYieldMode && !zenMode && streamingMarkdown === null}
-                    hideDuplicateH1Title={lesson.title}
+                    showToc={!highYieldMode && !zenMode}
                   />
-                  {streamingMarkdown === null && (
-                    <LessonHighlightToolbar
-                      containerRef={theoryProseRef}
-                      highlights={highlights}
-                      clozes={clozes}
-                      autoClozeActive={autoClozeActive}
-                      clozeRevealTick={clozeRevealTick}
-                      onAddHighlight={handleAddHighlight}
-                      onAddCloze={handleAddCloze}
-                      onAskAiSelection={handleAskAiHighlight}
-                    />
-                  )}
+                  <LessonHighlightToolbar
+                    containerRef={theoryProseRef}
+                    highlights={highlights}
+                    clozes={clozes}
+                    autoClozeActive={false}
+                    clozeRevealTick={clozeRevealTick}
+                    onAddHighlight={handleAddHighlight}
+                    onAddCloze={handleAddCloze}
+                    onAskAiSelection={handleAskAiHighlight}
+                  />
                 </div>
-              ) : (
-                <div className="py-12 text-center space-y-4 max-w-md mx-auto">
-                  <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
-                    <BookOpen className="w-6 h-6" />
-                  </div>
-                  <div className="space-y-1">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      Bài học này chưa có nội dung lý thuyết
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                      Bấm <strong>AI Tự soạn 7 phần Clinical Reasoning</strong> ngay (không cần tải nguồn trước), hoặc mở khung <strong>Nguồn tài liệu chuẩn</strong> để nạp PDF/slide/YouTube.
-                    </p>
-                  </div>
-                  {(isAdmin || lesson.is_custom) && (
-                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDraftTheory(`# ${lesson.title} (${lesson.lesson_code})\n\n## Phần 1. Định vị bài học\n- \n`);
-                          setEditorOpen(true);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs sm:text-sm font-semibold cursor-pointer"
-                      >
-                        <Edit3 className="w-4 h-4" />
-                        Dán bài Markdown ngay
-                      </button>
-                      <button
-                        type="button"
-                        disabled={aiLoading !== null}
-                        onClick={() => handleAiTheorySynthesis('deep_theory')}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[#0f3d82]/30 dark:border-teal-800 text-[#0f3d82] dark:text-teal-300 text-xs sm:text-sm font-semibold hover:bg-[#f0f5ff] dark:hover:bg-teal-950/40 cursor-pointer"
-                      >
-                        <Sparkles className="w-4 h-4" />
-                        AI Tự soạn 7 phần Clinical Reasoning
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </ContentProtection>
+              </ContentProtection>
+            )}
 
-            {/* Saved Custom Clozes & Yellow Highlights Drawer (with full sentence + heading context!) */}
+            {/* Saved Custom Clozes & Yellow Highlights Drawer */}
             <LessonHighlightsDrawer
               highlights={highlights}
               clozes={clozes}
@@ -2470,7 +1793,151 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               onAskAi={handleAskAiHighlight}
             />
 
-            {/* Post-Reading Section 1: Exclusive Clinical Pearls (placed cleanly AFTER the main lecture!) */}
+            {/* Clean Inline Verbatim Markdown Lecture Input / Editor Frame */}
+            {!zenMode && (
+              <section
+                id="guide-markdown-editor"
+                ref={markdownEditorRef}
+                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs overflow-hidden"
+              >
+                {hasTheory && !markdownEditorOpen ? (
+                  <button
+                    type="button"
+                    onClick={openInlineMarkdownEditor}
+                    className="w-full px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-xl bg-[#f0f5ff] dark:bg-slate-800 text-[#0f3d82] dark:text-[#93c5fd] flex items-center justify-center shrink-0">
+                        <Edit3 className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {isCoreReadOnlyMain
+                            ? 'Nhập / Lưu bản bài giảng Markdown riêng'
+                            : 'Nhập / Sửa bài giảng Markdown'}
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          Dán nội dung Markdown từ bên ngoài vào và bấm Lưu — hiển thị đúng nguyên bản 100%, không tự thêm bớt.
+                        </p>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0f3d82] dark:text-[#93c5fd] shrink-0">
+                      Mở khung sửa
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </span>
+                  </button>
+                ) : (
+                  <div className="p-4 sm:p-5 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5">
+                        <div className="w-8 h-8 rounded-xl bg-[#f0f5ff] dark:bg-slate-800 text-[#0f3d82] dark:text-[#93c5fd] flex items-center justify-center shrink-0 mt-0.5">
+                          <Edit3 className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h2 className="font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100">
+                            {isCoreReadOnlyMain
+                              ? `Nhập bản bài giảng Markdown riêng · STT ${lesson.stt} (${lesson.lesson_code})`
+                              : `Nhập / Sửa bài giảng Markdown · STT ${lesson.stt} (${lesson.lesson_code})`}
+                          </h2>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Dán nội dung từ bên ngoài vào bấm Lưu là hiển thị đúng nguyên bản 100%, không tự thêm bớt.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditorPreview(false)}
+                            className={cn(
+                              'px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer',
+                              !editorPreview
+                                ? 'bg-white dark:bg-slate-900 text-[#0f3d82] dark:text-[#93c5fd] shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-300'
+                            )}
+                          >
+                            Soạn thảo
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditorPreview(true)}
+                            className={cn(
+                              'px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer',
+                              editorPreview
+                                ? 'bg-white dark:bg-slate-900 text-[#0f3d82] dark:text-[#93c5fd] shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-300'
+                            )}
+                          >
+                            Xem trước
+                          </button>
+                        </div>
+
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer hover:border-[#0f3d82]">
+                          {uploadingImg ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ImagePlus className="w-3.5 h-3.5 text-[#0f3d82] dark:text-[#93c5fd]" />
+                          )}
+                          <span>{uploadingImg ? 'Đang tải...' : 'Chèn ảnh'}</span>
+                          <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
+                        </label>
+                      </div>
+                    </div>
+
+                    {editorPreview ? (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/40 dark:bg-slate-950/30 p-4 sm:p-6 min-h-[260px]">
+                        {draftTheory.trim() ? (
+                          <MarkdownViewer content={draftTheory} showToc={false} />
+                        ) : (
+                          <p className="text-xs text-slate-400">Chưa có nội dung Markdown để xem trước.</p>
+                        )}
+                      </div>
+                    ) : (
+                      <textarea
+                        value={draftTheory}
+                        onChange={(e) => setDraftTheory(e.target.value)}
+                        rows={14}
+                        placeholder="Dán nguyên bản bài giảng Markdown (hỗ trợ bảng GFM, công thức LaTeX $...$ / $$...$$, sơ đồ ```mermaid) vào đây..."
+                        className="w-full min-h-[280px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 p-3.5 sm:p-4 font-mono text-xs sm:text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0f3d82]/30 focus:border-[#0f3d82]"
+                      />
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {draftTheory.length.toLocaleString('vi-VN')} ký tự
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {hasTheory && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftTheory(activeDocContent);
+                              setEditorPreview(false);
+                              setMarkdownEditorOpen(false);
+                            }}
+                            className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                          >
+                            Đóng
+                          </button>
+                        )}
+                        <button
+                          id="btn-save-markdown-theory"
+                          type="button"
+                          onClick={handleSaveTheory}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs sm:text-sm font-semibold cursor-pointer shadow-2xs"
+                        >
+                          <Save className="w-4 h-4" />
+                          Lưu bài giảng
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Post-Reading Section: Exclusive Clinical Pearls */}
             {(displayPearls || isAdmin) && !zenMode && (
               displayPearls || editingPearls ? (
                 <div className="rounded-2xl border border-amber-200/90 dark:border-amber-800/70 bg-gradient-to-br from-amber-50/80 via-white to-teal-50/40 dark:from-amber-950/30 dark:via-slate-900 dark:to-teal-950/20 p-4 sm:p-5 space-y-2.5 shadow-2xs">
@@ -2553,10 +2020,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               )
             )}
 
-            {/* Post-Reading Section 2: AI Sources + Lecture Quality Validator (neatly tucked at bottom when not opened at top!) */}
-            {!showToolsAtTop && renderAiAndQualityTools()}
-
-            {/* Post-Reading Section 3: Personal Cloud-Synced Notes Box */}
+            {/* Personal Cloud-Synced Notes Box */}
             <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-2.5 shadow-2xs">
               <div className="flex items-center justify-between">
                 <label
@@ -2591,8 +2055,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               />
             </div>
           </div>
-          );
-        })()}
+        )}
 
         {/* ============================================================ */}
         {/* TAB 2: LUYỆN TẬP TRẮC NGHIỆM (MCQ & ĐÚNG/SAI)                */}
@@ -3170,99 +2633,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
           </ContentProtection>
         )}
       </div>
-
-      {/* Markdown Theory Editor Modal */}
-      {editorOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6">
-          <div className="w-full max-w-4xl max-h-[90vh] rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl flex flex-col overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <div>
-                <h2 className="font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100">
-                  Biên tập tài liệu Markdown · STT {lesson.stt} ({lesson.lesson_code})
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Hỗ trợ dán trực tiếp từ ChatGPT/Claude, bảng Markdown và tải ảnh sơ đồ y khoa.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditorOpen(false)}
-                className="p-2 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="px-5 py-2.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setEditorPreview(false)}
-                  className={cn(
-                    'px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                    !editorPreview
-                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                      : 'text-slate-600 dark:text-slate-300'
-                  )}
-                >
-                  Soạn thảo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditorPreview(true)}
-                  className={cn(
-                    'px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                    editorPreview
-                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                      : 'text-slate-600 dark:text-slate-300'
-                  )}
-                >
-                  Xem trước
-                </button>
-              </div>
-
-              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer hover:border-teal-500">
-                {uploadingImg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5 text-teal-600" />}
-                {uploadingImg ? 'Đang tải ảnh...' : 'Tải ảnh sơ đồ lên'}
-                <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
-              </label>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5">
-              {editorPreview ? (
-                <MarkdownViewer content={draftTheory} showToc={false} />
-              ) : (
-                <textarea
-                  value={draftTheory}
-                  onChange={(e) => setDraftTheory(e.target.value)}
-                  rows={18}
-                  placeholder="# Tên bài học..."
-                  className="w-full h-full min-h-[380px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 p-4 font-mono text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500/35"
-                />
-              )}
-            </div>
-
-            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditorOpen(false)}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveTheory}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs sm:text-sm font-semibold cursor-pointer"
-              >
-                <Save className="w-4 h-4" />
-                Lưu lên Cloud
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
     </div>
   );
 }

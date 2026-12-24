@@ -21,18 +21,15 @@ import {
   Palette,
   Plus,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
-  Sparkles,
   Sun,
   Trash2,
   Upload,
   UserCheck,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
-import { DEFAULT_GLOBAL_MASTER_PROMPT, GLOBAL_MASTER_PROMPT_VERSION } from '@/lib/saasConfig';
 import { getSupabaseClient } from '@/lib/supabase';
 import { compressImageToDataUrl } from '@/lib/imageCompress';
 import { safeClinicalPost } from '@/lib/clinicalFetch';
@@ -81,19 +78,10 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [changingPwd, setChangingPwd] = useState(false);
 
-  // Global Master Prompt state (synced with hydrated settings)
-  const [masterPromptDraft, setMasterPromptDraft] = useState(
-    settings.global_master_prompt || DEFAULT_GLOBAL_MASTER_PROMPT
-  );
-
   // Gemini key state
   const [keyDraft, setKeyDraft] = useState(geminiApiKey);
   const [showKey, setShowKey] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
-
-  useEffect(() => {
-    setMasterPromptDraft(settings.global_master_prompt || DEFAULT_GLOBAL_MASTER_PROMPT);
-  }, [settings.global_master_prompt]);
 
   useEffect(() => {
     setKeyDraft(geminiApiKey);
@@ -177,7 +165,7 @@ export default function SettingsPage() {
     <div className="space-y-6 max-w-4xl">
       <div>
         <p className="text-xs font-mono font-semibold uppercase tracking-wider text-teal-700 dark:text-teal-400 mb-1">
-          Tài khoản · Đồng bộ 24/7 · Prompt Toàn cục · Thiết bị &amp; Gói VIP
+          Tài khoản · Đồng bộ 24/7 · Cấu hình AI · Thiết bị &amp; Gói VIP
         </p>
         <h1 className="font-editorial text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-100">
           Tài Khoản &amp; Cài Đặt Hệ Thống
@@ -561,182 +549,89 @@ export default function SettingsPage() {
           <span className="flex items-center gap-2"><SlidersHorizontal className="w-5 h-5 text-sky-600 dark:text-sky-400" />Cấu hình AI &amp; Nâng cao</span>
           <span className="text-xs font-semibold text-[#0f3d82] dark:text-[#93c5fd] whitespace-nowrap">Mở / Thu gọn</span>
         </summary>
-        <div className="px-3 sm:px-4 pb-4 space-y-4">
-      {/* 4. GEMINI AI & MODEL CONFIGURATION */}
-      <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4 shadow-2xs">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#f0f5ff] dark:bg-teal-950 flex items-center justify-center text-[#0f3d82] dark:text-teal-400 shrink-0">
-            <KeyRound className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">
-              Cấu hình Gemini AI &amp; Model Soạn Bài Dài (1 chạm ra trọn bài · 65K Token)
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tab 1 dùng luồng Streaming SSE (<code>maxOutputTokens: 65.536</code>, tự động nối tiếp nếu bài cực dài và tự lưu liên tục). Bạn có thể chọn riêng model suy luận sâu cho Tab 1 và model nhanh cho Tab 2/Tab 3/AI Tutor.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid sm:grid-cols-2 gap-3">
-          <div>
-            <label
-              htmlFor="select-theory-model"
-              className="text-xs font-semibold text-[#0f3d82] dark:text-teal-300 block mb-1"
-            >
-              Model Tab 1 — Soạn bài giảng dài (Streaming)
-            </label>
-            <select
-              id="select-theory-model"
-              value={
-                ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'].includes(
-                  settings.theory_model || ''
-                )
-                  ? settings.theory_model
-                  : 'gemini-2.5-flash'
-              }
-              onChange={(e) => updateSettings({ theory_model: e.target.value })}
-              className="w-full rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/40 dark:bg-teal-950/30 px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100"
-            >
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Chuẩn)</option>
-              <option value="gemini-3-flash-preview">gemini-3-flash-preview (Mới)</option>
-              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Nhanh)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Trả phí)</option>
-            </select>
-          </div>
-
-          <div>
-            <label
-              htmlFor="select-quiz-model"
-              className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1"
-            >
-              Model Tab 2/3, Lâm sàng &amp; AI Tutor
-            </label>
-            <select
-              id="select-quiz-model"
-              value={
-                ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-2.5-pro'].includes(
-                  settings.gemini_model || ''
-                )
-                  ? settings.gemini_model
-                  : 'gemini-2.5-flash'
-              }
-              onChange={(e) => updateSettings({ gemini_model: e.target.value })}
-              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-xs font-mono"
-            >
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Chuẩn)</option>
-              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Nhanh)</option>
-              <option value="gemini-3-flash-preview">gemini-3-flash-preview (Mới)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Trả phí)</option>
-            </select>
-          </div>
-        </div>
-
-        <div>
-          <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-            GEMINI_API_KEY cá nhân (lưu an toàn trong trình duyệt)
-          </label>
-          <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <input
-                type={showKey ? 'text' : 'password'}
-                value={keyDraft}
-                onChange={(e) => setKeyDraft(e.target.value)}
-                placeholder="AIzaSy..."
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-3 pr-9 py-2.5 font-mono text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey((v) => !v)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
-              >
-                {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={handleSaveGeminiKey}
-              className="px-3.5 py-2.5 rounded-xl bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs font-semibold cursor-pointer"
-            >
-              Lưu Key
-            </button>
-            <button
-              type="button"
-              disabled={testingKey}
-              onClick={handleTestGeminiKey}
-              className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
-            >
-              {testingKey ? '...' : 'Test'}
-            </button>
-          </div>
-        </div>
-      </section>
-      {/* 2. GLOBAL MASTER PROMPT (2-LEVEL PROMPT SYSTEM) */}
-      <section
-        id="guide-global-prompt"
-        className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-3 shadow-2xs"
-      >
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-sky-50 dark:bg-sky-950/60 flex items-center justify-center text-sky-600 dark:text-sky-400 shrink-0">
-              <SlidersHorizontal className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">
-                  Prompt Toàn cục (Global Master Prompt · Cấp 1)
-                </h2>
-                <span className="px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950 text-teal-800 dark:text-teal-300 border border-teal-200/80 dark:border-teal-800/70 font-mono text-[10px] font-bold">
-                  {GLOBAL_MASTER_PROMPT_VERSION}
-                </span>
+        <div className="px-3 sm:px-4 pb-4">
+          <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4 shadow-2xs">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#f0f5ff] dark:bg-teal-950 flex items-center justify-center text-[#0f3d82] dark:text-teal-400 shrink-0">
+                <KeyRound className="w-5 h-5" />
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Chuẩn <strong>Clinical Reasoning-Based Teaching</strong> (7 phần · A–H · Mermaid · Bảng thuốc 9 cột · Ca lâm sàng 9 bước). Sửa Prompt <strong>KHÔNG</strong> tự ghi đè bài cũ — trong Tab 1 sẽ hiện thông báo để bạn tự chọn &ldquo;Tạo lại theo Prompt mới&rdquo; hoặc &ldquo;Gộp kiến thức mới&rdquo;.
-              </p>
+              <div>
+                <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">
+                  Cấu hình Gemini API Key &amp; Model AI
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Áp dụng cho tạo câu hỏi Trắc nghiệm &amp; Case lâm sàng (Tab 2/3), Công cụ Lâm sàng và AI Tutor.
+                </p>
+              </div>
             </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setMasterPromptDraft(DEFAULT_GLOBAL_MASTER_PROMPT);
-              updateSettings({
-                global_master_prompt: DEFAULT_GLOBAL_MASTER_PROMPT,
-                global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
-              });
-              showToast('Đã khôi phục Global Master Prompt v3.0 Clinical Reasoning chuẩn HMU.', 'info');
-            }}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Khôi phục mẫu v3.0
-          </button>
-        </div>
 
-        <textarea
-          rows={8}
-          value={masterPromptDraft}
-          onChange={(e) => setMasterPromptDraft(e.target.value)}
-          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 p-3.5 text-xs leading-relaxed font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500/30"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            Độ dài hiện tại: <strong className="font-mono">{masterPromptDraft.length.toLocaleString('vi-VN')}</strong> ký tự · Áp dụng cho cả 321 bài chuẩn &amp; bài tự thêm
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              updateSettings({
-                global_master_prompt: masterPromptDraft,
-                global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
-              });
-              showToast('Đã lưu Prompt Toàn cục! Các bài đã soạn cũ vẫn giữ nguyên cho tới khi bạn bấm Tạo lại.', 'success');
-            }}
-            className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer"
-          >
-            Lưu Prompt Toàn cục
-          </button>
-        </div>
-      </section>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="select-quiz-model"
+                  className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1"
+                >
+                  Model Tab 2/3, Lâm sàng &amp; AI Tutor
+                </label>
+                <select
+                  id="select-quiz-model"
+                  value={
+                    ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-2.5-pro'].includes(
+                      settings.gemini_model || ''
+                    )
+                      ? settings.gemini_model
+                      : 'gemini-2.5-flash'
+                  }
+                  onChange={(e) => updateSettings({ gemini_model: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-xs font-mono"
+                >
+                  <option value="gemini-2.5-flash">gemini-2.5-flash (Chuẩn)</option>
+                  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Nhanh)</option>
+                  <option value="gemini-3-flash-preview">gemini-3-flash-preview (Mới)</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro (Trả phí)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                  GEMINI_API_KEY cá nhân (lưu an toàn trong trình duyệt)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type={showKey ? 'text' : 'password'}
+                      value={keyDraft}
+                      onChange={(e) => setKeyDraft(e.target.value)}
+                      placeholder="AIzaSy..."
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-3 pr-9 py-2.5 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowKey((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+                    >
+                      {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSaveGeminiKey}
+                    className="px-3.5 py-2.5 rounded-xl bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Lưu Key
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingKey}
+                    onClick={handleTestGeminiKey}
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    {testingKey ? '...' : 'Test'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       </details>
 
