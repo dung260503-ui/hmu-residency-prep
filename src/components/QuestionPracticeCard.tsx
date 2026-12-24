@@ -7,7 +7,8 @@ import {
   Bookmark,
   BookMarked,
   CheckCircle2,
-  Flag,
+  Eye,
+  EyeOff,
   HelpCircle,
   RotateCcw,
   Scale,
@@ -29,8 +30,6 @@ interface QuestionPracticeCardProps {
   shuffleOptions?: boolean;
   shuffleSeed?: number;
   resetVersion?: number;
-  selectedForRedo?: boolean;
-  onToggleSelectForRedo?: () => void;
   onAnswered?: (isCorrect: boolean) => void;
   onDeleted?: (questionId: string) => void;
 }
@@ -42,8 +41,6 @@ export function QuestionPracticeCard({
   shuffleOptions = false,
   shuffleSeed = 0,
   resetVersion = 0,
-  selectedForRedo = false,
-  onToggleSelectForRedo,
   onAnswered,
   onDeleted,
 }: QuestionPracticeCardProps) {
@@ -51,8 +48,10 @@ export function QuestionPracticeCard({
     isAdmin,
     isCoreQuestion,
     progress,
+    hiddenQuestionIdSet,
     recordAnswer,
     toggleBookmark,
+    toggleHideQuestion,
     deleteQuestion,
     openAiTutor,
     showToast,
@@ -60,6 +59,7 @@ export function QuestionPracticeCard({
   const isLockedCore = !isAdmin && (Boolean(question.is_core) || isCoreQuestion(question.id));
   const qProgress = progress[question.id];
   const isBookmarked = Boolean(qProgress?.is_bookmarked);
+  const isHiddenEasy = hiddenQuestionIdSet.has(question.id);
   const wasFirstAttemptBeforeCheck = !qProgress || qProgress.attempts === 0;
 
   // MCQ state (stores originalKey 'A'|'B'|'C'|'D')
@@ -145,99 +145,38 @@ export function QuestionPracticeCard({
     setFirstTrySuccess(false);
   };
 
-  const difficultyBadge = () => {
-    if (question.difficulty === 'hard')
-      return 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800';
-    if (question.difficulty === 'easy')
-      return 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800';
-    return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
-  };
-
   return (
     <div
       className={cn(
         'rounded-2xl border bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4 shadow-2xs transition-colors',
-        selectedForRedo
-          ? 'border-teal-500 ring-1 ring-teal-500/25'
+        isHiddenEasy
+          ? 'border-dashed border-slate-300 dark:border-slate-700 opacity-85'
           : 'border-slate-200 dark:border-slate-800'
       )}
     >
-      {/* Card Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {onToggleSelectForRedo && (
-            <label
-              title="Tick chọn câu này để làm lại riêng"
-              className="inline-flex items-center cursor-pointer"
-            >
-              <input
-                type="checkbox"
-                checked={selectedForRedo}
-                onChange={onToggleSelectForRedo}
-                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-500 cursor-pointer"
-              />
-            </label>
-          )}
-          <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900">
+      {/* Single-Row Minimalist Card Header */}
+      <div className="flex items-center justify-between gap-2 flex-nowrap">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 shrink-0 tabular-nums">
             Câu {index + 1}
           </span>
-          <span
-            className={cn(
-              'text-[11px] font-semibold px-2.5 py-1 rounded-lg border',
-              question.type === 'MCQ_SINGLE'
-                ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border-teal-200 dark:border-teal-800'
-                : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-            )}
-          >
-            {question.type === 'MCQ_SINGLE' ? 'MCQ 1 đáp án' : 'Đúng / Sai (4 ý HMU)'}
-          </span>
-          <span className={cn('text-[11px] font-medium px-2 py-0.5 rounded-md border', difficultyBadge())}>
-            {question.difficulty === 'hard'
-              ? 'Vận dụng cao'
-              : question.difficulty === 'easy'
-                ? 'Cơ bản'
-                : 'Trung bình'}
-          </span>
-          {!isAdmin && (
-            <span
-              className={cn(
-                'text-[10px] font-semibold px-2 py-0.5 rounded-md border',
-                isLockedCore
-                  ? 'bg-[#0f3d82]/5 dark:bg-[#0f3d82]/30 text-[#0f3d82] dark:text-[#93c5fd] border-[#0f3d82]/20'
-                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-              )}
-            >
-              {isLockedCore ? '🔒 Đề gốc HMU' : '✨ Câu tôi thêm'}
-            </span>
-          )}
           {qProgress && qProgress.attempts > 0 && (
-            <span className="text-[11px] font-mono text-slate-400">
-              Đã làm {qProgress.attempts}x ({qProgress.correct_count} đúng)
+            <span
+              title={`Đã làm đúng ${qProgress.correct_count} / ${qProgress.attempts} lần`}
+              className="text-[11px] font-mono font-semibold text-slate-400 dark:text-slate-500 tabular-nums shrink-0"
+            >
+              {qProgress.correct_count}/{qProgress.attempts}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setReportOpen((v) => !v)}
-            title="Phản biện câu hỏi / góp ý chất lượng đề"
-            className={cn(
-              'p-1.5 rounded-lg border transition-colors cursor-pointer',
-              reportOpen
-                ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300'
-                : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-rose-600 hover:bg-slate-50 dark:hover:bg-slate-800'
-            )}
-          >
-            <Flag className="w-3.5 h-3.5" />
-          </button>
-
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => toggleBookmark(question.id, question.lesson_stt)}
-            title={isBookmarked ? 'Bỏ đánh dấu sao' : 'Đánh dấu sao (Bookmark)'}
+            title={isBookmarked ? 'Bỏ đánh dấu (Bookmark)' : 'Đánh dấu (Bookmark)'}
             className={cn(
-              'inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer',
+              'inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
               isBookmarked
                 ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
                 : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -249,6 +188,25 @@ export function QuestionPracticeCard({
 
           <button
             type="button"
+            onClick={() => toggleHideQuestion(question.id)}
+            title={
+              isHiddenEasy
+                ? 'Bỏ ẩn câu này (hiển thị lại trong danh sách ôn)'
+                : 'Ẩn câu dễ khỏi danh sách ôn (giữ nguyên % tiến độ)'
+            }
+            className={cn(
+              'inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+              isHiddenEasy
+                ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
+                : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+            )}
+          >
+            {isHiddenEasy ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{isHiddenEasy ? 'Bỏ ẩn' : 'Ẩn câu dễ'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() =>
               openAiTutor({
                 lesson,
@@ -256,23 +214,12 @@ export function QuestionPracticeCard({
                 initialPrompt: 'Hãy phân tích chi tiết cơ chế và chỉ rõ bẫy của các phương án nhiễu trong câu này.',
               })
             }
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50/60 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/50 text-xs font-medium transition-colors cursor-pointer"
+            title="Hỏi AI phân tích câu hỏi này"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50/60 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/50 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Hỏi AI
+            <span>AI</span>
           </button>
-
-          {!isLockedCore && (
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteOpen(true)}
-              title="Xóa câu hỏi này khỏi bài học"
-              aria-label={`Xóa Câu ${index + 1}`}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-[#b91c1c] hover:border-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          )}
         </div>
       </div>
 
@@ -594,6 +541,18 @@ export function QuestionPracticeCard({
               Làm lại
             </button>
           </div>
+        )}
+
+        {!isLockedCore && (
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteOpen(true)}
+            title="Xóa câu hỏi này khỏi bài học"
+            aria-label={`Xóa Câu ${index + 1}`}
+            className="p-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-[#b91c1c] hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer ml-auto"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
         )}
       </div>
 

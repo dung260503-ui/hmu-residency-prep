@@ -346,6 +346,7 @@ export interface UserSettings {
   vietqr_config?: VietQrConfig;
   lesson_highlights?: Record<string, LessonHighlightItem[]>;
   lesson_clozes?: Record<string, LessonClozeItem[]>;
+  hidden_question_ids?: string[];
 }
 
 export interface AiTutorContext {

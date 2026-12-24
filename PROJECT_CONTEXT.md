@@ -35,9 +35,9 @@ Nền tảng ôn thi Bác sĩ Nội trú Đại học Y Hà Nội & 128 CCHN Qu�
   - `src/app/layout.tsx` — Khai báo font 3 tầng, metadata PWA, `AppProvider` & `AppShell`.
   - `src/app/globals.css` — Token màu Light/Dark, `.hmu-surface`, `.medical-prose`, hiệu ứng lún nút iOS, Cloze/Highlight.
   - `src/components/AppShell.tsx` — Header, Sidebar desktop, Bottom Bar 5 mục, cụm `↑ Đầu trang / ↓ Cuối trang`, Sync status, Modals.
-  - `src/context/AppContext.tsx` — State trung tâm, đồng bộ Supabase Realtime, Auth, Theme, Zen Mode.
+  - `src/context/AppContext.tsx` — State trung tâm, công thức năng lượng tiến độ 4×25% (`lessonProgressByStt`), ẩn câu dễ đồng bộ Cloud (`hidden_question_ids`), Supabase Realtime, Auth, Theme, Zen Mode.
 - **Routes giao diện (`src/app/`)**:
-  - `page.tsx` (321 bài học), `lessons/[stt]/page.tsx` (Tab 1 đọc & nhập/sửa Markdown nguyên bản 100% + bôi đen Che Cloze/Tô vàng; Tab 2 MCQ/Đ-S; Tab 3 Case LS).
+  - `page.tsx` (Danh mục 321 bài học + thanh năng lượng tiến độ `5px` 0–100% 5 mức màu kèm `%` Mono dưới badge `LT | X câu`), `lessons/[stt]/page.tsx` (Tab 1 đọc & nhập/sửa Markdown nguyên bản 100% + bôi đen Che Cloze/Tô vàng; Tab 2 MCQ/Đ-S header 1 hàng tối giản + `Ẩn câu dễ` & gạt `Đã ẩn (X)`; Tab 3 Case LS vuốt ngang mượt).
   - `clinical/page.tsx` (Bộ công cụ lâm sàng), `review/page.tsx` (Anki FSRS), `exam/page.tsx` (Phòng thi).
   - `dashboard/page.tsx` (Tiến độ), `import/page.tsx` (Nhập học liệu), `settings/page.tsx` (Cloud Sync, Gemini API Key & Model Tab 2/3/Lâm sàng/Tutor, 2 thiết bị, Cá nhân hóa), `pricing/page.tsx`, `admin/page.tsx`, `legal/page.tsx`.
 - **API Routes (`src/app/api/`)**:

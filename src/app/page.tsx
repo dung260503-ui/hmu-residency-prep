@@ -14,10 +14,8 @@ import {
   ChevronUp,
   Circle,
   Clock,
-  FileText,
   FileUp,
   Flag,
-  HelpCircle,
   Layers,
   ListOrdered,
   MoreHorizontal,
@@ -83,9 +81,68 @@ function nextCycledStatus(cur: LessonStatus): LessonStatus {
   return 'not_started';
 }
 
+function getEnergyBarColors(pct: number): { fill: string; text: string } {
+  if (pct >= 100) {
+    return {
+      fill: 'bg-emerald-600 dark:bg-emerald-500',
+      text: 'text-emerald-700 dark:text-emerald-400 font-bold',
+    };
+  }
+  if (pct >= 75) {
+    return {
+      fill: 'bg-cyan-500 dark:bg-cyan-400',
+      text: 'text-cyan-700 dark:text-cyan-300 font-semibold',
+    };
+  }
+  if (pct >= 50) {
+    return {
+      fill: 'bg-blue-600 dark:bg-blue-500',
+      text: 'text-blue-700 dark:text-blue-300 font-semibold',
+    };
+  }
+  if (pct >= 25) {
+    return {
+      fill: 'bg-amber-500 dark:bg-amber-400',
+      text: 'text-amber-700 dark:text-amber-300 font-semibold',
+    };
+  }
+  if (pct > 0) {
+    return {
+      fill: 'bg-rose-400 dark:bg-rose-500/80',
+      text: 'text-rose-600 dark:text-rose-300 font-medium',
+    };
+  }
+  return {
+    fill: 'bg-slate-300 dark:bg-slate-600',
+    text: 'text-slate-400 dark:text-slate-500',
+  };
+}
+
+function LessonEnergyBar({ pct }: { pct: number }) {
+  const safePct = Math.min(100, Math.max(0, Math.round(pct)));
+  const colors = getEnergyBarColors(safePct);
+  return (
+    <div
+      className="flex items-center gap-1.5 min-w-[96px] sm:w-28"
+      title={`Năng lượng tiến độ: ${safePct}% (Lý thuyết 25% · MCQ 25% · Đúng/Sai 25% · Case LS 25%)`}
+    >
+      <div className="flex-1 h-[5px] rounded-full bg-slate-200/85 dark:bg-slate-800 overflow-hidden">
+        <div
+          className={cn('h-full rounded-full transition-all duration-300', colors.fill)}
+          style={{ width: `${safePct}%` }}
+        />
+      </div>
+      <span className={cn('font-mono text-[10px] leading-none tabular-nums shrink-0', colors.text)}>
+        {safePct}%
+      </span>
+    </div>
+  );
+}
+
 const LessonRow321 = React.memo(function LessonRow321({
   lesson,
   totalQ,
+  progressPct,
   highlighted = false,
   onOpenLesson,
   onCycleStatus,
@@ -93,6 +150,7 @@ const LessonRow321 = React.memo(function LessonRow321({
 }: {
   lesson: Lesson;
   totalQ: number;
+  progressPct: number;
   highlighted?: boolean;
   onOpenLesson: (stt: string) => void;
   onCycleStatus: (stt: string, next: LessonStatus) => void;
@@ -166,12 +224,6 @@ const LessonRow321 = React.memo(function LessonRow321({
                   CCHN
                 </span>
               )}
-              {hasTheory && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.2 rounded bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300">
-                  <FileText className="w-2.5 h-2.5" />
-                  Lý thuyết
-                </span>
-              )}
               {readCount > 0 && (
                 <span className="text-[10px] font-mono font-semibold px-1.5 py-0.2 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
                   Đọc ×{readCount}
@@ -190,12 +242,24 @@ const LessonRow321 = React.memo(function LessonRow321({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 pl-9 sm:pl-0">
-          {totalQ > 0 && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
-              <HelpCircle className="w-3 h-3 text-teal-600 dark:text-teal-400" />
-              {totalQ} câu
-            </span>
-          )}
+          <div className="flex flex-col sm:items-end gap-1">
+            {(hasTheory || totalQ > 0) && (
+              <div className="flex items-center gap-1.5">
+                {hasTheory && (
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 text-[10px] font-semibold">
+                    <BookOpen className="w-2.5 h-2.5" />
+                    LT
+                  </span>
+                )}
+                {totalQ > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
+                    {totalQ} câu
+                  </span>
+                )}
+              </div>
+            )}
+            <LessonEnergyBar pct={progressPct} />
+          </div>
           <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-teal-600 transition-colors hidden sm:block" />
         </div>
       </Link>
@@ -223,6 +287,7 @@ export default function HomePage() {
     lessons,
     lessonMap,
     questionCountByLesson,
+    lessonProgressByStt,
     user,
     isAdmin,
     updateLessonStatus,
@@ -446,6 +511,7 @@ export default function HomePage() {
     let inProgressCount = 0;
     let isUncertain = false;
     let totalReads = 0;
+    let progressSum = 0;
 
     for (const l of linkedLessons) {
       const qCount = questionCountByLesson.get(l.stt)?.total ?? 0;
@@ -455,7 +521,11 @@ export default function HomePage() {
       else if (l.status === 'in_progress') inProgressCount += 1;
       if (l.is_uncertain) isUncertain = true;
       totalReads += l.theory_read_count || 0;
+      progressSum += lessonProgressByStt.get(l.stt) ?? 0;
     }
+
+    const progressPct =
+      linkedLessons.length > 0 ? Math.round(progressSum / linkedLessons.length) : 0;
 
     const status: LessonStatus =
       linkedLessons.length > 0 && completedCount === linkedLessons.length
@@ -472,6 +542,7 @@ export default function HomePage() {
       status,
       isUncertain,
       totalReads,
+      progressPct,
     };
   };
 
@@ -1311,17 +1382,24 @@ export default function HomePage() {
                             </div>
 
                             <div className="flex items-center gap-2 shrink-0 pl-9 sm:pl-0">
-                              {meta.hasTheory && (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 text-[10px] font-semibold">
-                                  <BookOpen className="w-2.5 h-2.5" />
-                                  LT
-                                </span>
-                              )}
-                              {meta.totalQ > 0 && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
-                                  {meta.totalQ} câu
-                                </span>
-                              )}
+                              <div className="flex flex-col sm:items-end gap-1">
+                                {(meta.hasTheory || meta.totalQ > 0) && (
+                                  <div className="flex items-center gap-1.5">
+                                    {meta.hasTheory && (
+                                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 text-[10px] font-semibold">
+                                        <BookOpen className="w-2.5 h-2.5" />
+                                        LT
+                                      </span>
+                                    )}
+                                    {meta.totalQ > 0 && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
+                                        {meta.totalQ} câu
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                <LessonEnergyBar pct={meta.progressPct} />
+                              </div>
                               <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-teal-600 hidden sm:block" />
                             </div>
                           </Link>
@@ -1369,6 +1447,7 @@ export default function HomePage() {
                     key={l.stt}
                     lesson={l}
                     totalQ={questionCountByLesson.get(l.stt)?.total ?? 0}
+                    progressPct={lessonProgressByStt.get(l.stt) ?? 0}
                     highlighted={highlightedTarget?.stt === l.stt}
                     onOpenLesson={handleOpenLesson}
                     onCycleStatus={handleCycleStatus}
@@ -1399,6 +1478,7 @@ export default function HomePage() {
                     key={l.stt}
                     lesson={l}
                     totalQ={questionCountByLesson.get(l.stt)?.total ?? 0}
+                    progressPct={lessonProgressByStt.get(l.stt) ?? 0}
                     highlighted={highlightedTarget?.stt === l.stt}
                     onOpenLesson={handleOpenLesson}
                     onCycleStatus={handleCycleStatus}

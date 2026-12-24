@@ -224,6 +224,8 @@ interface AppContextValue {
   // Derived helpers
   lessonMap: Map<string, Lesson>;
   questionCountByLesson: Map<string, { total: number; mcq: number; tf: number; cases: number }>;
+  lessonProgressByStt: Map<string, number>;
+  hiddenQuestionIdSet: Set<string>;
 
   // Auth & Cloud Sync 24/7
   supabaseConfigured: boolean;
@@ -261,6 +263,7 @@ interface AppContextValue {
   recordAnswer: (questionId: string, lessonStt: string, isCorrect: boolean) => Promise<UserQuestionProgress>;
   rateAnkiCard: (questionId: string, rating: AnkiRating) => Promise<UserQuestionProgress | null>;
   toggleBookmark: (questionId: string, lessonStt: string) => Promise<void>;
+  toggleHideQuestion: (questionId: string) => Promise<void>;
   saveExamSession: (session: ExamSession) => Promise<void>;
   submitQuestionReport: (
     questionId: string,
@@ -1463,6 +1466,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 vietqr_config?: UserSettings['vietqr_config'];
                 lesson_highlights?: UserSettings['lesson_highlights'];
                 lesson_clozes?: UserSettings['lesson_clozes'];
+                hidden_question_ids?: string[];
               };
 
             // PER-USER ISOLATED AI RULES: never carry User A's rules when switching accounts!
@@ -1473,6 +1477,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   : []),
                 ...(!switchedAccount && Array.isArray(settingsRef.current.ai_feedback_rules)
                   ? settingsRef.current.ai_feedback_rules.map((r) => String(r).trim()).filter(Boolean)
+                  : []),
+              ])
+            );
+
+            const mergedHiddenIds = Array.from(
+              new Set([
+                ...(Array.isArray(cloudUiProfile.hidden_question_ids)
+                  ? cloudUiProfile.hidden_question_ids.map((id) => String(id).trim()).filter(Boolean)
+                  : []),
+                ...(!switchedAccount && Array.isArray(settingsRef.current.hidden_question_ids)
+                  ? settingsRef.current.hidden_question_ids.map((id) => String(id).trim()).filter(Boolean)
                   : []),
               ])
             );
@@ -1520,6 +1535,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 cloudUiProfile.lesson_highlights || (switchedAccount ? undefined : settingsRef.current.lesson_highlights),
               lesson_clozes:
                 cloudUiProfile.lesson_clozes || (switchedAccount ? undefined : settingsRef.current.lesson_clozes),
+              hidden_question_ids: Array.isArray(cloudUiProfile.hidden_question_ids)
+                ? cloudUiProfile.hidden_question_ids.map((id) => String(id).trim()).filter(Boolean)
+                : mergedHiddenIds,
               role: isOwnerAccount
                 ? settingsRef.current.role || 'admin'
                 : 'student',
@@ -1871,6 +1889,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
               );
             });
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_settings', filter: `user_id=eq.${user.id}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            const row = payload.new as { study_plan?: Record<string, unknown> };
+            const rawPlan = row.study_plan && typeof row.study_plan === 'object' ? row.study_plan : {};
+            const uiProfile =
+              rawPlan._ui_profile && typeof rawPlan._ui_profile === 'object'
+                ? (rawPlan._ui_profile as Record<string, unknown>)
+                : null;
+            if (uiProfile && Array.isArray(uiProfile.hidden_question_ids)) {
+              const incomingHidden = uiProfile.hidden_question_ids
+                .map((id) => String(id).trim())
+                .filter(Boolean);
+              setSettings((prev) => {
+                const next = { ...prev, hidden_question_ids: incomingHidden };
+                settingsRef.current = next;
+                return next;
+              });
+              setLastSyncedAt(new Date().toISOString());
+            }
           }
         }
       )
@@ -2468,6 +2511,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ...(isOwnerNow && nextSettings.vietqr_config ? { vietqr_config: nextSettings.vietqr_config } : {}),
           lesson_highlights: nextSettings.lesson_highlights || {},
           lesson_clozes: nextSettings.lesson_clozes || {},
+          hidden_question_ids: nextSettings.hidden_question_ids || [],
         },
       };
       const res = await client.from('user_settings').upsert(
@@ -2497,6 +2541,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, []);
+
+  const toggleHideQuestion = useCallback(
+    async (questionId: string) => {
+      const existing = settingsRef.current.hidden_question_ids || [];
+      const isHidden = existing.includes(questionId);
+      const nextHidden = isHidden
+        ? existing.filter((id) => id !== questionId)
+        : [...existing, questionId];
+      await updateSettings({ hidden_question_ids: nextHidden });
+      showToast(
+        isHidden
+          ? 'Đã bỏ ẩn câu hỏi và hiển thị lại trong danh sách ôn.'
+          : 'Đã ẩn câu hỏi khỏi danh sách ôn (vẫn giữ nguyên % tiến độ & đồng bộ Cloud).',
+        'info'
+      );
+    },
+    [updateSettings, showToast]
+  );
 
   const addAiFeedbackRule = useCallback(
     async (rule: string) => {
@@ -2953,6 +3015,98 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return map;
   }, [questions]);
 
+  const hiddenQuestionIdSet = useMemo(
+    () => new Set(settings.hidden_question_ids || []),
+    [settings.hidden_question_ids]
+  );
+
+  // 4-Part × 25% Lesson Mastery Formula (0..100%, preserves % even when easy questions are hidden!)
+  const lessonProgressByStt = useMemo(() => {
+    const qBuckets = new Map<
+      string,
+      {
+        mcqTotal: number;
+        mcqCorrect: number;
+        tfTotal: number;
+        tfCorrect: number;
+        caseSubTotal: number;
+        caseSubCorrect: number;
+      }
+    >();
+
+    for (const q of questions) {
+      let bucket = qBuckets.get(q.lesson_stt);
+      if (!bucket) {
+        bucket = {
+          mcqTotal: 0,
+          mcqCorrect: 0,
+          tfTotal: 0,
+          tfCorrect: 0,
+          caseSubTotal: 0,
+          caseSubCorrect: 0,
+        };
+        qBuckets.set(q.lesson_stt, bucket);
+      }
+      if (q.type === 'MCQ_SINGLE') {
+        bucket.mcqTotal += 1;
+        const p = progress[q.id];
+        if (p && (p.correct_count > 0 || p.last_is_correct === true)) {
+          bucket.mcqCorrect += 1;
+        }
+      } else if (q.type === 'TRUE_FALSE_GROUP') {
+        bucket.tfTotal += 1;
+        const p = progress[q.id];
+        if (p && (p.correct_count > 0 || p.last_is_correct === true)) {
+          bucket.tfCorrect += 1;
+        }
+      } else if (q.type === 'CLINICAL_CASE') {
+        const subs = q.payload?.sub_questions || [];
+        for (const sq of subs) {
+          bucket.caseSubTotal += 1;
+          const p = progress[`${q.id}::${sq.id}`];
+          if (p && (p.correct_count > 0 || p.last_is_correct === true)) {
+            bucket.caseSubCorrect += 1;
+          }
+        }
+      }
+    }
+
+    const map = new Map<string, number>();
+    for (const l of lessons) {
+      const b = qBuckets.get(l.stt);
+      const theoryDone =
+        l.status === 'completed' ||
+        Boolean(l.checklist?.theory) ||
+        (l.theory_read_count || 0) > 0;
+      const theoryScore = theoryDone ? 25 : 0;
+
+      const mcqScore =
+        b && b.mcqTotal > 0
+          ? (b.mcqCorrect / b.mcqTotal) * 25
+          : l.checklist?.mcq || l.status === 'completed'
+            ? 25
+            : 0;
+
+      const tfScore =
+        b && b.tfTotal > 0
+          ? (b.tfCorrect / b.tfTotal) * 25
+          : l.checklist?.tf || l.status === 'completed'
+            ? 25
+            : 0;
+
+      const caseScore =
+        b && b.caseSubTotal > 0
+          ? (b.caseSubCorrect / b.caseSubTotal) * 25
+          : l.checklist?.cases || l.status === 'completed'
+            ? 25
+            : 0;
+
+      const total = Math.min(100, Math.max(0, Math.round(theoryScore + mcqScore + tfScore + caseScore)));
+      map.set(l.stt, total);
+    }
+    return map;
+  }, [lessons, questions, progress]);
+
   const value = useMemo<AppContextValue>(
     () => ({
       lessons,
@@ -2985,6 +3139,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       submitLeaderboardScore,
       lessonMap,
       questionCountByLesson,
+      lessonProgressByStt,
+      hiddenQuestionIdSet,
       supabaseConfigured: isSupabaseConfigured,
       user,
       syncState,
@@ -3011,6 +3167,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recordAnswer,
       rateAnkiCard,
       toggleBookmark,
+      toggleHideQuestion,
       saveExamSession,
       submitQuestionReport,
       updateQuestionReport,
@@ -3077,6 +3234,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       submitLeaderboardScore,
       lessonMap,
       questionCountByLesson,
+      lessonProgressByStt,
+      hiddenQuestionIdSet,
       user,
       syncState,
       syncError,
@@ -3102,6 +3261,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recordAnswer,
       rateAnkiCard,
       toggleBookmark,
+      toggleHideQuestion,
       saveExamSession,
       submitQuestionReport,
       updateQuestionReport,

@@ -10,7 +10,6 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
-  CheckSquare,
   ChevronDown,
   ChevronUp,
   Circle,
@@ -77,7 +76,7 @@ import type {
 
 type DetailTab = 'theory' | 'quiz' | 'cases';
 type AiActionMode = 'mcq_5' | 'tf_1' | 'case_1' | 'questions';
-type PracticeSubset = 'all' | 'wrong' | 'selected';
+type PracticeSubset = 'all' | 'wrong';
 
 function extractHighYieldMarkdown(md: string): string {
   const lines = md.split('\n');
@@ -122,6 +121,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     lessonMap,
     questions,
     progress,
+    hiddenQuestionIdSet,
     user,
     settings,
     geminiApiKey,
@@ -228,8 +228,8 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [shuffleActive, setShuffleActive] = useState(false);
   const [shuffleSeed, setShuffleSeed] = useState(0);
   const [resetVersion, setResetVersion] = useState(0);
-  const [practiceSubset, setPracticeSubset] = useState<PracticeSubset>('all');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [practiceSubset, setPracticeSubset] = useState<'all' | 'wrong'>('all');
+  const [showHiddenQuestions, setShowHiddenQuestions] = useState(false);
   const [sessionWrongIds, setSessionWrongIds] = useState<string[]>([]);
 
   // Inline Verbatim Markdown Editor state
@@ -333,7 +333,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       setShuffleSeed(0);
       setResetVersion(0);
       setPracticeSubset('all');
-      setSelectedIds([]);
+      setShowHiddenQuestions(false);
       setQuestionFocusTopic('');
       setSessionWrongIds([]);
       setMoreToolsOpen(false);
@@ -571,16 +571,51 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     return set;
   }, [allQuizQuestions, progress, sessionWrongIds]);
 
+  const hiddenCountInLesson = useMemo(
+    () => allQuizQuestions.filter((q) => hiddenQuestionIdSet.has(q.id)).length,
+    [allQuizQuestions, hiddenQuestionIdSet]
+  );
+
+  const originalQuizIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    mcqQuestions.forEach((q, idx) => map.set(q.id, idx));
+    tfQuestions.forEach((q, idx) => map.set(q.id, mcqQuestions.length + idx));
+    return map;
+  }, [mcqQuestions, tfQuestions]);
+
+  const originalTfIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    tfQuestions.forEach((q, idx) => map.set(q.id, idx));
+    return map;
+  }, [tfQuestions]);
+
+  const visibleMcqQuestions = useMemo(
+    () =>
+      showHiddenQuestions
+        ? mcqQuestions
+        : mcqQuestions.filter((q) => !hiddenQuestionIdSet.has(q.id)),
+    [mcqQuestions, showHiddenQuestions, hiddenQuestionIdSet]
+  );
+
+  const visibleTfQuestions = useMemo(
+    () =>
+      showHiddenQuestions
+        ? tfQuestions
+        : tfQuestions.filter((q) => !hiddenQuestionIdSet.has(q.id)),
+    [tfQuestions, showHiddenQuestions, hiddenQuestionIdSet]
+  );
+
   const focusedQuizQuestions = useMemo<Array<McqQuestion | TrueFalseQuestion>>(() => {
     let base = allQuizQuestions;
     if (quizFilter === 'MCQ_SINGLE') base = mcqQuestions;
     else if (quizFilter === 'TRUE_FALSE_GROUP') base = tfQuestions;
 
+    if (!showHiddenQuestions) {
+      base = base.filter((q) => !hiddenQuestionIdSet.has(q.id));
+    }
+
     if (practiceSubset === 'wrong') {
       base = base.filter((q) => wrongQuizIdSet.has(q.id));
-    } else if (practiceSubset === 'selected') {
-      const selSet = new Set(selectedIds);
-      base = base.filter((q) => selSet.has(q.id));
     }
 
     if (shuffleActive) {
@@ -592,9 +627,10 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     mcqQuestions,
     tfQuestions,
     quizFilter,
+    showHiddenQuestions,
+    hiddenQuestionIdSet,
     practiceSubset,
     wrongQuizIdSet,
-    selectedIds,
     shuffleActive,
     paddedStt,
     shuffleSeed,
@@ -796,10 +832,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     });
   };
 
-  const toggleSelectForRedo = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
-
   const handleQuestionAnswered = (id: string, isCorrect: boolean) => {
     setSessionWrongIds((prev) => {
       if (isCorrect) return prev.filter((x) => x !== id);
@@ -841,20 +873,27 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       return;
     }
     setQuizFilter('all');
-    setPracticeSubset('wrong');
+    setPracticeSubset((prev) => (prev === 'wrong' ? 'all' : 'wrong'));
     setResetVersion((v) => v + 1);
-    showToast(`Đang lọc ${wrongQuizIdSet.size} câu sai để làm lại.`, 'info');
+    showToast(
+      practiceSubset === 'wrong'
+        ? 'Đã quay về danh sách câu hỏi đang ôn.'
+        : `Đang lọc ${wrongQuizIdSet.size} câu sai để làm lại.`,
+      'info'
+    );
   };
 
-  const handleRedoSelected = () => {
-    if (selectedIds.length === 0) {
-      showToast('Hãy tick vào ô chọn ở góc trên trái các câu bạn muốn làm lại trước.', 'info');
-      return;
-    }
-    setQuizFilter('all');
-    setPracticeSubset('selected');
-    setResetVersion((v) => v + 1);
-    showToast(`Đang lọc ${selectedIds.length} câu bạn đã chọn để làm lại.`, 'info');
+  const handleToggleShowHidden = () => {
+    setShowHiddenQuestions((prev) => {
+      const next = !prev;
+      showToast(
+        next
+          ? 'Đang hiện toàn bộ đề (bao gồm các câu dễ đã ẩn) — bấm nút mắt trên thẻ để bỏ ẩn.'
+          : 'Đã ẩn lại các câu dễ khỏi danh sách ôn.',
+        'info'
+      );
+      return next;
+    });
   };
 
   const handleNotesChange = (value: string) => {
@@ -963,7 +1002,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   };
 
   const handleQuestionDeleted = (deletedId: string) => {
-    setSelectedIds((prev) => prev.filter((id) => id !== deletedId));
     setSessionWrongIds((prev) => prev.filter((id) => id !== deletedId));
     setActiveCaseIdx((idx) => Math.max(0, Math.min(idx, Math.max(0, clinicalCases.length - 2))));
   };
@@ -2317,19 +2355,44 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   </button>
 
                   <button
-                    id="btn-redo-selected"
+                    id="btn-toggle-hidden-questions"
                     type="button"
-                    onClick={handleRedoSelected}
-                    disabled={selectedIds.length === 0}
+                    role="switch"
+                    aria-checked={showHiddenQuestions}
+                    onClick={handleToggleShowHidden}
+                    title={
+                      showHiddenQuestions
+                        ? 'Đang bật xem lại toàn bộ đề (bấm để ẩn lại các câu dễ)'
+                        : 'Bật để hiện lại toàn bộ câu hỏi đã ẩn và bỏ ẩn khi cần'
+                    }
                     className={cn(
-                      'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-40',
-                      practiceSubset === 'selected'
-                        ? 'bg-sky-600 border-sky-600 text-white'
-                        : 'border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                      'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer',
+                      showHiddenQuestions
+                        ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-[#0f3d82]'
                     )}
                   >
-                    <CheckSquare className="w-3.5 h-3.5" />
-                    Đã chọn ({selectedIds.length})
+                    {showHiddenQuestions ? (
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>Đã ẩn ({hiddenCountInLesson})</span>
+                    <span
+                      className={cn(
+                        'w-6 h-3.5 rounded-full p-0.5 flex items-center transition-colors',
+                        showHiddenQuestions
+                          ? 'bg-white/30 justify-end'
+                          : 'bg-slate-200 dark:bg-slate-700 justify-start'
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'w-2.5 h-2.5 rounded-full transition-colors',
+                          showHiddenQuestions ? 'bg-white' : 'bg-slate-500 dark:bg-slate-300'
+                        )}
+                      />
+                    </span>
                   </button>
 
                   {practiceSubset !== 'all' && (
@@ -2380,7 +2443,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                 <div className="rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-teal-900 dark:text-teal-200">
                   <span>
                     {practiceSubset === 'wrong' && <strong>Đang làm lại {focusedQuizQuestions.length} câu sai</strong>}
-                    {practiceSubset === 'selected' && <strong>Đang làm lại {focusedQuizQuestions.length} câu đã chọn</strong>}
                     {practiceSubset === 'all' && shuffleActive && (
                       <strong>Đang bật chế độ Đảo câu &amp; Đảo đáp án ({focusedQuizQuestions.length} câu)</strong>
                     )}
@@ -2397,23 +2459,37 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   </button>
                 </div>
 
-                <div className="space-y-4">
-                  {focusedQuizQuestions.map((q, idx) => (
-                    <QuestionPracticeCard
-                      key={q.id}
-                      question={q}
-                      index={idx}
-                      lesson={lesson}
-                      shuffleOptions={shuffleActive}
-                      shuffleSeed={shuffleSeed}
-                      resetVersion={resetVersion}
-                      selectedForRedo={selectedIds.includes(q.id)}
-                      onToggleSelectForRedo={() => toggleSelectForRedo(q.id)}
-                      onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
-                      onDeleted={handleQuestionDeleted}
-                    />
-                  ))}
-                </div>
+                {focusedQuizQuestions.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/60 py-10 px-4 text-center space-y-2 text-xs text-slate-500">
+                    <p>Không còn câu hỏi nào hiển thị trong bộ lọc hiện tại.</p>
+                    {hiddenCountInLesson > 0 && !showHiddenQuestions && (
+                      <button
+                        type="button"
+                        onClick={handleToggleShowHidden}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0f3d82] text-white font-semibold cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Hiện lại {hiddenCountInLesson} câu đã ẩn
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {focusedQuizQuestions.map((q, idx) => (
+                      <QuestionPracticeCard
+                        key={q.id}
+                        question={q}
+                        index={shuffleActive ? idx : (originalQuizIndexMap.get(q.id) ?? idx)}
+                        lesson={lesson}
+                        shuffleOptions={shuffleActive}
+                        shuffleSeed={shuffleSeed}
+                        resetVersion={resetVersion}
+                        onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
+                        onDeleted={handleQuestionDeleted}
+                      />
+                    ))}
+                  </div>
+                )}
               </section>
             ) : (
               <>
@@ -2427,19 +2503,29 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                       <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/60 py-10 px-4 text-center text-xs text-slate-500">
                         Chưa có câu hỏi MCQ cho bài này.
                       </div>
+                    ) : visibleMcqQuestions.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/60 py-8 px-4 text-center space-y-2 text-xs text-slate-500">
+                        <p>Toàn bộ {mcqQuestions.length} câu MCQ của bài này đang được ẩn (câu dễ).</p>
+                        <button
+                          type="button"
+                          onClick={handleToggleShowHidden}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0f3d82] text-white font-semibold cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Hiện lại full đề ({hiddenCountInLesson} câu đã ẩn)
+                        </button>
+                      </div>
                     ) : (
                       <div className="space-y-4">
-                        {mcqQuestions.map((q, idx) => (
+                        {visibleMcqQuestions.map((q, idx) => (
                           <QuestionPracticeCard
                             key={q.id}
                             question={q}
-                            index={idx}
+                            index={originalQuizIndexMap.get(q.id) ?? idx}
                             lesson={lesson}
                             shuffleOptions={false}
                             shuffleSeed={shuffleSeed}
                             resetVersion={resetVersion}
-                            selectedForRedo={selectedIds.includes(q.id)}
-                            onToggleSelectForRedo={() => toggleSelectForRedo(q.id)}
                             onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
                             onDeleted={handleQuestionDeleted}
                           />
@@ -2459,19 +2545,33 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                       <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/60 py-10 px-4 text-center text-xs text-slate-500">
                         Chưa có câu hỏi Đúng/Sai 4 ý cho bài này.
                       </div>
+                    ) : visibleTfQuestions.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/60 py-8 px-4 text-center space-y-2 text-xs text-slate-500">
+                        <p>Toàn bộ {tfQuestions.length} câu Đúng/Sai của bài này đang được ẩn.</p>
+                        <button
+                          type="button"
+                          onClick={handleToggleShowHidden}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0f3d82] text-white font-semibold cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Hiện lại full đề ({hiddenCountInLesson} câu đã ẩn)
+                        </button>
+                      </div>
                     ) : (
                       <div className="space-y-4">
-                        {tfQuestions.map((q, idx) => (
+                        {visibleTfQuestions.map((q, idx) => (
                           <QuestionPracticeCard
                             key={q.id}
                             question={q}
-                            index={quizFilter === 'all' ? mcqQuestions.length + idx : idx}
+                            index={
+                              quizFilter === 'all'
+                                ? (originalQuizIndexMap.get(q.id) ?? mcqQuestions.length + idx)
+                                : (originalTfIndexMap.get(q.id) ?? idx)
+                            }
                             lesson={lesson}
                             shuffleOptions={false}
                             shuffleSeed={shuffleSeed}
                             resetVersion={resetVersion}
-                            selectedForRedo={selectedIds.includes(q.id)}
-                            onToggleSelectForRedo={() => toggleSelectForRedo(q.id)}
                             onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
                             onDeleted={handleQuestionDeleted}
                           />
@@ -2490,18 +2590,18 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
         {/* ============================================================ */}
         {activeTab === 'cases' && (
           <ContentProtection label={`Case lâm sàng STT ${lesson.stt}`} className="space-y-4">
-            {/* Compact Top Row: Case selector + single '+ Tạo / Nhập Case' toggle */}
+            {/* Compact Top Row: Smooth horizontal-scroll Case selector + '+ Tạo / Nhập Case' toggle */}
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 min-w-0">
                 {clinicalCases.length > 0 ? (
-                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar touch-pan-x pr-1">
                     {clinicalCases.map((c, idx) => (
                       <button
                         key={c.id}
                         type="button"
                         onClick={() => setActiveCaseIdx(idx)}
                         className={cn(
-                          'px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors',
+                          'shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors',
                           activeCaseIdx === idx
                             ? 'bg-[#0f3d82] text-white'
                             : 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70'
@@ -2512,7 +2612,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                     ))}
                   </div>
                 ) : (
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                  <div className="text-xs text-slate-500 dark:text-slate-400 min-w-0 truncate">
                     Case lâm sàng 4 bước tuần tự chuẩn bệnh phòng
                   </div>
                 )}
