@@ -242,6 +242,7 @@ interface AppContextValue {
   syncState: SyncState;
   syncError: string | null;
   lastSyncedAt: string | null;
+  cloudQuestionCount: number | null;
   signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
   signUpWithEmail: (email: string, password: string) => Promise<{ error?: string; message?: string }>;
   signInWithGoogle: () => Promise<{ error?: string }>;
@@ -422,6 +423,32 @@ function isMissingColumnError(err: { code?: string; message?: string } | null): 
   return err.code === '42703' || err.code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache');
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: number };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014
+  );
+}
+
+function safeSetLocalStorageItem(key: string, value: string, onQuotaError?: () => void): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      console.warn(`localStorage quota exceeded while saving ${key}`);
+      onQuotaError?.();
+    } else {
+      console.warn(`localStorage write failed for ${key}:`, err);
+    }
+    return false;
+  }
+}
+
 function formatSupabaseError(step: string, err: unknown): string {
   const e = err as { code?: string; message?: string; details?: string } | null;
   const code = e?.code ? `(${e.code}) ` : '';
@@ -463,6 +490,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [syncState, setSyncState] = useState<SyncState>('local');
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudQuestionCount, setCloudQuestionCount] = useState<number | null>(null);
 
   // UI overlays
   const [zenMode, setZenMode] = useState(false);
@@ -493,6 +521,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const pendingSettingsSyncRef = useRef<boolean>(false);
   const pullInFlightRef = useRef<boolean>(false);
   const lastPullMsRef = useRef<number>(0);
+  const hydratedRef = useRef<boolean>(false);
+  const lastQuotaWarnMsRef = useRef<number>(0);
   const [unsyncedCount, setUnsyncedCount] = useState<number>(0);
 
   const getPendingCount = useCallback((): number => {
@@ -505,6 +535,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const warnStorageQuotaExceeded = useCallback(() => {
+    const now = Date.now();
+    if (now - lastQuotaWarnMsRef.current < 15_000) return;
+    lastQuotaWarnMsRef.current = now;
+    showToast(
+      'Bộ nhớ máy gần đầy, không lưu được trên máy — hãy bấm Xuất Backup JSON.',
+      'error'
+    );
+  }, [showToast]);
+
   const persistPendingQueues = useCallback(() => {
     const count =
       pendingLessonSttsRef.current.size +
@@ -513,19 +553,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pendingProgressIdsRef.current.size +
       (pendingSettingsSyncRef.current ? 1 : 0);
     setUnsyncedCount(count);
-    try {
-      localStorage.setItem(
-        STORAGE_KEYS.PENDING_SYNC,
-        JSON.stringify({
-          lessons: Array.from(pendingLessonSttsRef.current),
-          questions: Array.from(pendingQuestionIdsRef.current),
-          deletedQuestions: Array.from(pendingDeletedQIdsRef.current),
-          progress: Array.from(pendingProgressIdsRef.current),
-          settings: pendingSettingsSyncRef.current,
-        })
-      );
-    } catch {}
-  }, []);
+    safeSetLocalStorageItem(
+      STORAGE_KEYS.PENDING_SYNC,
+      JSON.stringify({
+        lessons: Array.from(pendingLessonSttsRef.current),
+        questions: Array.from(pendingQuestionIdsRef.current),
+        deletedQuestions: Array.from(pendingDeletedQIdsRef.current),
+        progress: Array.from(pendingProgressIdsRef.current),
+        settings: pendingSettingsSyncRef.current,
+      }),
+      warnStorageQuotaExceeded
+    );
+  }, [warnStorageQuotaExceeded]);
 
   useEffect(() => { userRef.current = user; }, [user]);
   useEffect(() => { lessonsRef.current = lessons; }, [lessons]);
@@ -799,6 +838,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Fall back safely
     } finally {
+      hydratedRef.current = true;
       setHydrated(true);
     }
 
@@ -811,18 +851,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons)); } catch {}
+      if (pullInFlightRef.current) return;
+      safeSetLocalStorageItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons), warnStorageQuotaExceeded);
     }, 450);
     return () => clearTimeout(t);
-  }, [lessons, hydrated]);
+  }, [lessons, hydrated, warnStorageQuotaExceeded]);
 
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(questions)); } catch {}
+      if (pullInFlightRef.current) return;
+      safeSetLocalStorageItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(questions), warnStorageQuotaExceeded);
     }, 350);
     return () => clearTimeout(t);
-  }, [questions, hydrated]);
+  }, [questions, hydrated, warnStorageQuotaExceeded]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -911,11 +953,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const syncLessonToCloud = useCallback(
-    async (updated: Lesson) => {
+    async (updated: Lesson): Promise<{ ok: boolean; error?: string }> => {
       // Immediately persist lessons locally & queue pending sync before network attempt
-      try {
-        localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessonsRef.current));
-      } catch {}
+      safeSetLocalStorageItem(
+        STORAGE_KEYS.LESSONS,
+        JSON.stringify(lessonsRef.current),
+        warnStorageQuotaExceeded
+      );
       pendingLessonSttsRef.current.add(updated.stt);
       persistPendingQueues();
 
@@ -925,7 +969,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (activeUser && settingsRef.current.auto_sync_enabled !== false) {
           showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
         }
-        return;
+        return { ok: false, error: 'Đang offline hoặc chưa bật đồng bộ.' };
       }
       setSyncState('syncing');
       try {
@@ -940,28 +984,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (res.error) {
+          const errText = formatSupabaseError('upsert:lessons', res.error);
           console.error('Lesson cloud sync error:', res.error);
           pendingLessonSttsRef.current.add(updated.stt);
           persistPendingQueues();
-          setSyncError(formatSupabaseError('upsert:lessons', res.error));
+          setSyncError(errText);
           setSyncState('error');
           showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
-        } else {
-          pendingLessonSttsRef.current.delete(updated.stt);
-          persistPendingQueues();
-          setSyncError(null);
-          setSyncState('synced');
-          setLastSyncedAt(new Date().toISOString());
+          return { ok: false, error: errText };
         }
+        pendingLessonSttsRef.current.delete(updated.stt);
+        persistPendingQueues();
+        setSyncError(null);
+        setSyncState('synced');
+        setLastSyncedAt(new Date().toISOString());
+        return { ok: true };
       } catch (err) {
+        const errText = formatSupabaseError('upsert:lessons', err);
         pendingLessonSttsRef.current.add(updated.stt);
         persistPendingQueues();
-        setSyncError(formatSupabaseError('upsert:lessons', err));
+        setSyncError(errText);
         setSyncState('error');
         showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+        return { ok: false, error: errText };
       }
     },
-    [persistPendingQueues, showToast]
+    [persistPendingQueues, showToast, warnStorageQuotaExceeded]
   );
 
   // Register device & single-session ID in Supabase (Admin has UNLIMITED devices & NEVER gets kicked!)
@@ -1090,6 +1138,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSyncState('offline');
         return { ok: true };
       }
+      if (!hydratedRef.current) {
+        return { ok: false, error: 'Đang nạp dữ liệu trên máy, vui lòng thử lại sau giây lát.' };
+      }
       if (pullInFlightRef.current) return { ok: true };
       pullInFlightRef.current = true;
       lastPullMsRef.current = Date.now();
@@ -1148,6 +1199,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         currentSyncStep = 'pull:lessons';
+        const fetchAllPaged = async (table: 'questions' | 'user_question_progress', orderCol: string) => {
+          const allRows: Record<string, unknown>[] = [];
+          const PAGE_SIZE = 1000;
+          let from = 0;
+          while (true) {
+            const { data, error } = await client
+              .from(table)
+              .select('*')
+              .eq('user_id', activeUser.id)
+              .order(orderCol, { ascending: true })
+              .range(from, from + PAGE_SIZE - 1);
+            if (error) return { data: null as Record<string, unknown>[] | null, error };
+            const batch = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+            allRows.push(...batch);
+            if (batch.length < PAGE_SIZE) break;
+            from += PAGE_SIZE;
+          }
+          return { data: allRows, error: null };
+        };
+
         const [
           lessonsRes,
           questionsRes,
@@ -1161,8 +1232,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           coreCatalog,
         ] = await Promise.all([
           client.from('lessons').select('*').eq('user_id', activeUser.id).order('stt', { ascending: true }),
-          client.from('questions').select('*').eq('user_id', activeUser.id),
-          client.from('user_question_progress').select('*').eq('user_id', activeUser.id),
+          fetchAllPaged('questions', 'id'),
+          fetchAllPaged('user_question_progress', 'question_id'),
           client
             .from('exam_sessions')
             .select('*')
@@ -1188,7 +1259,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           fetchLatestCoreCatalog(client),
         ]);
 
-        if (lessonsRes.error) throw Object.assign(new Error(lessonsRes.error.message), lessonsRes.error, { _step: 'select:lessons' });
+        if (lessonsRes.error) {
+          throw Object.assign(new Error(lessonsRes.error.message), lessonsRes.error, { _step: 'select:lessons' });
+        }
+        if (questionsRes.error) {
+          throw Object.assign(new Error(questionsRes.error.message), questionsRes.error, { _step: 'select:questions' });
+        }
+        if (Array.isArray(questionsRes.data)) {
+          setCloudQuestionCount(questionsRes.data.length);
+        }
 
         if (coreCatalog) {
           setCoreCatalogMeta(extractCoreMeta(coreCatalog));
@@ -1538,8 +1617,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setLessons(mergedCloudLessons);
           resolvedLessonsForAdminAutoPublish = mergedCloudLessons;
 
+          let pushBackError: string | null = null;
           if (lessonsToPushBack.length > 0) {
-            Promise.allSettled(lessonsToPushBack.map((l) => syncLessonToCloud(l))).catch(() => {});
+            for (const l of lessonsToPushBack) {
+              const lRes = await syncLessonToCloud(l);
+              if (!lRes.ok && lRes.error && !pushBackError) {
+                pushBackError = lRes.error;
+              }
+            }
           }
 
           // Resolve merged deleted_question_ids tombstones BEFORE merging questions so deleted questions never resurrect
@@ -1570,17 +1655,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           // Questions merge with updated_at & tombstone filtering
           if (questionsRes.data) {
             const cloudQs = questionsRes.data.map((row) => ({
-              id: row.id,
-              lesson_stt: row.lesson_stt,
+              id: String(row.id || ''),
+              lesson_stt: String(row.lesson_stt || ''),
               type: row.type,
-              stem: row.stem,
+              stem: String(row.stem || ''),
               payload: row.payload,
-              reference: row.source_citation || '',
-              source_citation: row.source_citation || '',
-              difficulty: row.difficulty || 'medium',
-              is_core: isOwnerAccount || coreQuestionIdsRef.current.has(row.id),
-              created_at: row.created_at,
-              updated_at: row.updated_at,
+              reference: String(row.source_citation || ''),
+              source_citation: String(row.source_citation || ''),
+              difficulty: (row.difficulty as Question['difficulty']) || 'medium',
+              is_core: isOwnerAccount || coreQuestionIdsRef.current.has(String(row.id || '')),
+              created_at: row.created_at ? String(row.created_at) : undefined,
+              updated_at: row.updated_at ? String(row.updated_at) : undefined,
             })) as Question[];
 
             const byId = new Map<string, Question>();
@@ -1636,60 +1721,66 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             setQuestions(finalQuestions);
             resolvedQuestionsForAdminAutoPublish = finalQuestions;
 
-            // Push back any local-only or newer questions to Cloud so nothing is stranded locally
+            // Push back any local-only or newer questions to Cloud and AWAIT completion (never fire-and-forget!)
             if (questionsToPushBack.length > 0) {
               const uniquePush = Array.from(new Map(questionsToPushBack.map((q) => [q.id, q])).values());
               persistPendingQueues();
-              Promise.allSettled(
-                Array.from({ length: Math.ceil(uniquePush.length / 100) }, (_, idx) => {
-                  const chunk = uniquePush.slice(idx * 100, (idx + 1) * 100);
-                  return client
-                    .from('questions')
-                    .upsert(
-                      chunk.map((q) => ({
-                        user_id: activeUser.id,
-                        id: q.id,
-                        lesson_stt: q.lesson_stt,
-                        type: q.type,
-                        stem: q.stem,
-                        payload: q.payload,
-                        source_citation: q.reference || q.source_citation || '',
-                        difficulty: q.difficulty || 'medium',
-                        updated_at: q.updated_at || new Date().toISOString(),
-                      })),
-                      { onConflict: 'user_id,id' }
-                    )
-                    .then(({ error }) => {
-                      if (!error) {
-                        for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
-                        persistPendingQueues();
-                      }
-                    });
-                })
-              ).catch(() => {});
+              let pushedNewCount = 0;
+              for (let idx = 0; idx < uniquePush.length; idx += 100) {
+                const chunk = uniquePush.slice(idx, idx + 100);
+                const { error: pbErr } = await client.from('questions').upsert(
+                  chunk.map((q) => ({
+                    user_id: activeUser.id,
+                    id: q.id,
+                    lesson_stt: q.lesson_stt,
+                    type: q.type,
+                    stem: q.stem,
+                    payload: q.payload,
+                    source_citation: q.reference || q.source_citation || '',
+                    difficulty: q.difficulty || 'medium',
+                    updated_at: q.updated_at || new Date().toISOString(),
+                  })),
+                  { onConflict: 'user_id,id' }
+                );
+                if (pbErr) {
+                  const errText = formatSupabaseError('pushBack:questions', pbErr);
+                  if (!pushBackError) pushBackError = errText;
+                } else {
+                  for (const q of chunk) {
+                    if (!cloudById.has(q.id)) pushedNewCount += 1;
+                    pendingQuestionIdsRef.current.delete(q.id);
+                  }
+                }
+              }
+              persistPendingQueues();
+              if (pushedNewCount > 0) {
+                setCloudQuestionCount(cloudQs.length + pushedNewCount);
+              }
             }
           }
 
           if (progressRes.data) {
             const pMap: Record<string, UserQuestionProgress> = switchedAccount ? {} : { ...progressRef.current };
             for (const row of progressRes.data) {
+              const qId = String(row.question_id || '');
+              if (!qId) continue;
               const incoming: UserQuestionProgress = {
-                question_id: row.question_id,
-                lesson_stt: row.lesson_stt,
-                attempts: row.attempts,
-                correct_count: row.correct_count,
-                wrong_count: row.wrong_count,
-                consecutive_correct: row.consecutive_correct,
-                leitner_box: row.leitner_box,
-                ease_factor: row.ease_factor,
-                interval_days: row.interval_days,
-                next_review_at: row.next_review_at,
-                last_answered_at: row.last_answered_at,
-                last_is_correct: row.last_is_correct,
-                is_bookmarked: row.is_bookmarked,
-                needs_review: row.needs_review,
+                question_id: qId,
+                lesson_stt: String(row.lesson_stt || ''),
+                attempts: Number(row.attempts || 0),
+                correct_count: Number(row.correct_count || 0),
+                wrong_count: Number(row.wrong_count || 0),
+                consecutive_correct: Number(row.consecutive_correct || 0),
+                leitner_box: Number(row.leitner_box || 1),
+                ease_factor: Number(row.ease_factor || 2.5),
+                interval_days: Number(row.interval_days || 1),
+                next_review_at: row.next_review_at ? String(row.next_review_at) : null,
+                last_answered_at: row.last_answered_at ? String(row.last_answered_at) : null,
+                last_is_correct: typeof row.last_is_correct === 'boolean' ? row.last_is_correct : null,
+                is_bookmarked: Boolean(row.is_bookmarked),
+                needs_review: Boolean(row.needs_review),
               };
-              const existing = pMap[row.question_id];
+              const existing = pMap[qId];
               const existingMs = existing?.last_answered_at ? new Date(existing.last_answered_at).getTime() : 0;
               const incomingMs = incoming.last_answered_at ? new Date(incoming.last_answered_at).getTime() : 0;
               if (!existing || incomingMs >= existingMs || incoming.attempts > existing.attempts) {
@@ -1886,6 +1977,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         // Secondary tables (device/subscription) must never block study-data sync
         await registerDeviceAndSession(activeUser).catch(() => {});
+        if (pushBackError) {
+          setSyncState('error');
+          setSyncError(pushBackError);
+          return { ok: false, error: pushBackError };
+        }
         setSyncState('synced');
         setSyncError(null);
         setLastSyncedAt(new Date().toISOString());
@@ -1905,18 +2001,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [registerDeviceAndSession, syncLessonToCloud]
   );
 
-  // Flush any queued offline/pending edits to Supabase (used on online, focus, visibilitychange, pagehide)
-  const flushPendingSync = useCallback(async () => {
+  // Flush any queued offline/pending edits to Supabase (used on push-before-pull, focus, online, visibilitychange, pagehide)
+  const flushPendingSync = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     const client = getSupabaseClient();
     const activeUser = userRef.current;
-    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
+      return { ok: true };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { ok: false, error: 'Đang offline — chưa thể đẩy thay đổi lên Cloud.' };
+    }
+
+    const { data: sessCheck } = await client.auth.getSession();
+    if (!sessCheck.session?.access_token) {
+      const { data: refreshed } = await client.auth.refreshSession();
+      if (!refreshed.session?.access_token) {
+        return {
+          ok: false,
+          error: '[flush:session] Phiên JWT chưa sẵn sàng hoặc đã hết hạn — chưa đẩy thay đổi lên Cloud.',
+        };
+      }
+    }
+
+    let firstError: string | null = null;
 
     const lessonStts = Array.from(pendingLessonSttsRef.current);
     for (const stt of lessonStts) {
       const lesson = lessonsRef.current.find((l) => l.stt === stt);
       if (lesson) {
-        await syncLessonToCloud(lesson);
+        const lRes = await syncLessonToCloud(lesson);
+        if (!lRes.ok && lRes.error && !firstError) firstError = lRes.error;
       } else {
         pendingLessonSttsRef.current.delete(stt);
       }
@@ -1924,24 +2038,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const qIds = Array.from(pendingQuestionIdsRef.current);
     if (qIds.length > 0) {
-      const toPush = questionsRef.current.filter((q) => qIds.includes(q.id));
+      const qIdSet = new Set(qIds);
+      const toPush = questionsRef.current.filter((q) => qIdSet.has(q.id));
       if (toPush.length > 0) {
-        const { error } = await client.from('questions').upsert(
-          toPush.map((q) => ({
-            user_id: activeUser.id,
-            id: q.id,
-            lesson_stt: q.lesson_stt,
-            type: q.type,
-            stem: q.stem,
-            payload: q.payload,
-            source_citation: q.reference || q.source_citation || '',
-            difficulty: q.difficulty || 'medium',
-            updated_at: q.updated_at || new Date().toISOString(),
-          })),
-          { onConflict: 'user_id,id' }
-        );
-        if (!error) {
-          for (const id of qIds) pendingQuestionIdsRef.current.delete(id);
+        for (let i = 0; i < toPush.length; i += 100) {
+          const chunk = toPush.slice(i, i + 100);
+          const { error } = await client.from('questions').upsert(
+            chunk.map((q) => ({
+              user_id: activeUser.id,
+              id: q.id,
+              lesson_stt: q.lesson_stt,
+              type: q.type,
+              stem: q.stem,
+              payload: q.payload,
+              source_citation: q.reference || q.source_citation || '',
+              difficulty: q.difficulty || 'medium',
+              updated_at: q.updated_at || new Date().toISOString(),
+            })),
+            { onConflict: 'user_id,id' }
+          );
+          if (error) {
+            if (!firstError) firstError = formatSupabaseError('flush:questions', error);
+          } else {
+            for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
+          }
         }
       } else {
         pendingQuestionIdsRef.current.clear();
@@ -1956,7 +2076,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .delete()
         .eq('user_id', activeUser.id)
         .in('id', chunk);
-      if (!error) {
+      if (error) {
+        if (!firstError) firstError = formatSupabaseError('flush:delete_questions', error);
+      } else {
         for (const id of chunk) pendingDeletedQIdsRef.current.delete(id);
       }
     }
@@ -1969,7 +2091,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           { user_id: activeUser.id, ...item, updated_at: new Date().toISOString() },
           { onConflict: 'user_id,question_id' }
         );
-        if (!error) pendingProgressIdsRef.current.delete(qId);
+        if (error) {
+          if (!firstError) firstError = formatSupabaseError('flush:user_question_progress', error);
+        } else {
+          pendingProgressIdsRef.current.delete(qId);
+        }
       } else {
         pendingProgressIdsRef.current.delete(qId);
       }
@@ -1994,7 +2120,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           lesson_clozes: cur.lesson_clozes || {},
           hidden_question_ids: cur.hidden_question_ids || [],
           deleted_question_ids: cur.deleted_question_ids || {},
-          enable_google_search_grounding: cur.enable_google_search_grounding !== false,
+          enable_google_search_grounding: cur.enable_google_search_grounding === true,
         },
       };
       const { error } = await client.from('user_settings').upsert(
@@ -2010,9 +2136,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         },
         { onConflict: 'user_id' }
       );
-      if (!error) pendingSettingsSyncRef.current = false;
+      if (error) {
+        if (!firstError) firstError = formatSupabaseError('flush:user_settings', error);
+      } else {
+        pendingSettingsSyncRef.current = false;
+      }
     }
+
     persistPendingQueues();
+    if (firstError) {
+      setSyncState('error');
+      setSyncError(firstError);
+      return { ok: false, error: firstError };
+    }
+    return { ok: true };
   }, [syncLessonToCloud, persistPendingQueues]);
 
   // 3. Subscribe to Supabase Auth with resilient iOS/PWA session handling (never signOut on transient network failure)
@@ -2034,10 +2171,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         userRef.current = sessionUser;
         setUser(sessionUser);
         setAuthLoading(false);
-        if (sessionUser) {
+        if (sessionUser && hydratedRef.current) {
           initialPullDoneForUid = sessionUser.id;
-          void flushPendingSync().then(() => pullOrSeedCloudData(sessionUser));
-        } else {
+          void flushPendingSync().then((fRes) => {
+            if (fRes.ok) void pullOrSeedCloudData(sessionUser);
+          });
+        } else if (!sessionUser) {
           setSyncState('local');
         }
       })
@@ -2066,12 +2205,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setUser(nextUser);
         setAuthLoading(false);
         if (
-          (event === 'SIGNED_IN' && isNewLogin) ||
-          event === 'USER_UPDATED' ||
-          (event === 'TOKEN_REFRESHED' && Date.now() - lastPullMsRef.current > 30_000)
+          hydratedRef.current &&
+          ((event === 'SIGNED_IN' && isNewLogin) ||
+            event === 'USER_UPDATED' ||
+            (event === 'TOKEN_REFRESHED' && Date.now() - lastPullMsRef.current > 30_000))
         ) {
           initialPullDoneForUid = nextUser.id;
-          void flushPendingSync().then(() => pullOrSeedCloudData(nextUser));
+          void flushPendingSync().then((fRes) => {
+            if (fRes.ok) void pullOrSeedCloudData(nextUser);
+          });
         }
       }
       // If nextUser is null on non-SIGNED_OUT events (e.g. offline/transient refresh error), keep current session intact!
@@ -2086,7 +2228,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         void flushPendingSync();
         return;
       }
-      void flushPendingSync().then(() => pullOrSeedCloudData(activeUser));
+      if (!hydratedRef.current) return;
+      void flushPendingSync().then((fRes) => {
+        if (fRes.ok) void pullOrSeedCloudData(activeUser);
+      });
     };
 
     const onVisibilityChange = () => {
@@ -2126,6 +2271,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [pullOrSeedCloudData, flushPendingSync]);
+
+  // Trigger initial Push -> Pull once localStorage hydration has completed & user is authenticated
+  const initialHydratedSyncUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!hydrated || !user || settings.auto_sync_enabled === false) return;
+    if (initialHydratedSyncUidRef.current === user.id) return;
+    initialHydratedSyncUidRef.current = user.id;
+    void flushPendingSync().then((fRes) => {
+      if (fRes.ok) void pullOrSeedCloudData(user);
+    });
+  }, [hydrated, user, settings.auto_sync_enabled, flushPendingSync, pullOrSeedCloudData]);
 
   // 4. Supabase Realtime 24/7 across lessons, questions, progress, study_logs, settings, subscriptions, payment_orders
   const autoSyncEnabled = settings.auto_sync_enabled !== false;
@@ -2472,18 +2628,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       // 2. Save a per-UID safety snapshot in localStorage when NOT explicitly wiping for account switch
       if (activeUid && (!wantWipe || remainingPending > 0)) {
-        try {
-          localStorage.setItem(
-            `hmu_prep_backup_${activeUid}`,
-            JSON.stringify({
-              savedAt: new Date().toISOString(),
-              lessons: lessonsRef.current,
-              questions: questionsRef.current,
-              progress: progressRef.current,
-              settings: settingsRef.current,
-            })
-          );
-        } catch {}
+        // Only write duplicate per-UID backup when quota allows (never jeopardize primary storage)
+        safeSetLocalStorageItem(
+          `hmu_prep_backup_${activeUid}`,
+          JSON.stringify({
+            savedAt: new Date().toISOString(),
+            lessons: lessonsRef.current,
+            questions: questionsRef.current,
+            progress: progressRef.current,
+            settings: settingsRef.current,
+          }),
+          warnStorageQuotaExceeded
+        );
       }
 
       const client = getSupabaseClient();
@@ -2560,7 +2716,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const forceCloudSync = useCallback(async () => {
     if (!userRef.current) return;
-    await flushPendingSync();
+    if (!hydratedRef.current) {
+      showToast('Đang nạp dữ liệu trên máy, vui lòng thử lại sau giây lát.', 'info');
+      return;
+    }
+    const flushRes = await flushPendingSync();
+    if (!flushRes.ok) {
+      const msg = flushRes.error || 'Không đẩy được dữ liệu đang chờ lên Cloud.';
+      setSyncState('error');
+      setSyncError(msg);
+      showToast(`Chưa kéo dữ liệu vì lỗi đẩy lên: ${msg}`, 'error');
+      return;
+    }
     const res = await pullOrSeedCloudData(userRef.current);
     if (res?.ok) {
       showToast('Đã đồng bộ dữ liệu mới nhất từ Supabase Cloud.', 'success');
@@ -2882,10 +3049,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       questionsRef.current = nextAll;
       setQuestions(nextAll);
 
-      // Immediately persist questions locally & enqueue pending sync
-      try {
-        localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(nextAll));
-      } catch {}
+      // Immediately persist questions locally & enqueue pending sync (warn clearly on QuotaExceededError)
+      safeSetLocalStorageItem(
+        STORAGE_KEYS.QUESTIONS,
+        JSON.stringify(nextAll),
+        warnStorageQuotaExceeded
+      );
       for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
       persistPendingQueues();
 
@@ -3035,9 +3204,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const nextAll = questionsRef.current.filter((q) => !idSet.has(q.id));
       questionsRef.current = nextAll;
       setQuestions(nextAll);
-      try {
-        localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(nextAll));
-      } catch {}
+      safeSetLocalStorageItem(
+        STORAGE_KEYS.QUESTIONS,
+        JSON.stringify(nextAll),
+        warnStorageQuotaExceeded
+      );
 
       // Clean pending upsert queue for deleted IDs
       for (const id of uniqueIds) pendingQuestionIdsRef.current.delete(id);
@@ -3955,6 +4126,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncState,
       syncError,
       lastSyncedAt,
+      cloudQuestionCount,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
@@ -4052,6 +4224,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncState,
       syncError,
       lastSyncedAt,
+      cloudQuestionCount,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,

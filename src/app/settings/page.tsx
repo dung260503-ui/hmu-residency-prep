@@ -51,6 +51,8 @@ export default function SettingsPage() {
     syncState,
     syncError,
     lastSyncedAt,
+    cloudQuestionCount,
+    questions,
     signInWithEmail,
     signUpWithEmail,
     signInWithGoogle,
@@ -386,6 +388,16 @@ export default function SettingsPage() {
                           : syncState === 'offline'
                             ? 'Chế độ Offline'
                             : 'Lưu cục bộ'}
+                  </strong>
+                </div>
+                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 tabular-nums pt-0.5">
+                  Cloud: <strong>{cloudQuestionCount !== null ? `${cloudQuestionCount} câu` : '—'}</strong>
+                  {' · '}
+                  Máy: <strong>{questions.length} câu</strong>
+                  {' · '}
+                  Chờ đẩy:{' '}
+                  <strong className={unsyncedCount > 0 ? 'text-[#b91c1c] dark:text-rose-400' : ''}>
+                    {unsyncedCount}
                   </strong>
                 </div>
                 {syncError && (
