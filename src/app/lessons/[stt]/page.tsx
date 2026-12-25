@@ -46,6 +46,13 @@ import { useApp } from '@/context/AppContext';
 import { cn, generateId, seededShuffle, validateBulkQuestionsJson } from '@/lib/utils';
 import { buildSafeApiHeaders } from '@/lib/clinicalFetch';
 import { uploadMedicalImage } from '@/lib/supabase';
+import {
+  getMainTabTitle,
+  getVisibleUserTabs,
+  isMainTabDeleted,
+  recordTabDeletionInDocs,
+  upsertMainMetaInDocs,
+} from '@/lib/theoryDocsSync';
 import { MarkdownViewer } from '@/components/MarkdownViewer';
 import { QuestionPracticeCard } from '@/components/QuestionPracticeCard';
 import { ClinicalCaseView } from '@/components/ClinicalCaseView';
@@ -66,6 +73,7 @@ import { MedicalVisualAtlas } from '@/components/MedicalVisualAtlas';
 import { isCchn128Lesson, getModuleCodeFromLessonCode, MODULE_MAP } from '@/data/curriculum_meta';
 import type {
   ClinicalCaseQuestion,
+  Lesson,
   LessonChecklist,
   LessonStatus,
   McqQuestion,
@@ -656,11 +664,16 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
 
   // Multi-tab Markdown content
   const theoryDocs: TheoryDocTab[] = lesson?.theory_docs || [];
+  // All theory tabs are 100% equal (add, edit, rename, delete) with shared tombstones synced via theory_docs.
+  const visibleDocs = useMemo(() => getVisibleUserTabs(theoryDocs), [theoryDocs]);
+  const mainHidden = useMemo(() => isMainTabDeleted(theoryDocs), [theoryDocs]);
+  const mainTitle = useMemo(() => getMainTabTitle(theoryDocs), [theoryDocs]);
+  const pageCount = visibleDocs.length + (mainHidden ? 0 : 1);
   const activeDocContent = useMemo(() => {
-    if (!lesson) return '';
-    if (activeDocTabId === 'main') return lesson.theory_markdown;
-    return theoryDocs.find((d) => d.id === activeDocTabId)?.content || '';
-  }, [lesson, activeDocTabId, theoryDocs]);
+    if (!lesson || pageCount === 0) return '';
+    if (activeDocTabId === 'main') return mainHidden ? '' : lesson.theory_markdown;
+    return visibleDocs.find((d) => d.id === activeDocTabId)?.content || '';
+  }, [lesson, pageCount, activeDocTabId, mainHidden, visibleDocs]);
 
   const displayedMarkdown = activeDocContent;
 
@@ -908,10 +921,8 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     }, 650);
   };
 
-  const isCoreReadOnlyMain =
-    !isAdmin &&
-    activeDocTabId === 'main' &&
-    (Boolean(lesson.is_core) || Boolean(lesson.core_locked) || !lesson.is_custom);
+  // All theory tabs are equal — no read-only lock on any tab
+  const isCoreReadOnlyMain = false;
 
   const openInlineMarkdownEditor = () => {
     setDraftTheory(activeDocContent);
@@ -963,8 +974,29 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     showToast('Đã lưu bài giảng Markdown nguyên bản 100%!', 'success');
   };
 
+  useEffect(() => {
+    if (!lesson) return;
+    if (pageCount === 0) {
+      if (activeDocTabId !== '') setActiveDocTabId('');
+      return;
+    }
+    if (activeDocTabId === '' || (activeDocTabId === 'main' && mainHidden)) {
+      setActiveDocTabId(visibleDocs.length > 0 ? visibleDocs[0].id : 'main');
+    } else if (activeDocTabId !== 'main' && !visibleDocs.some((d) => d.id === activeDocTabId)) {
+      setActiveDocTabId(!mainHidden ? 'main' : visibleDocs[0]?.id || '');
+    }
+  }, [lesson, pageCount, activeDocTabId, mainHidden, visibleDocs]);
+
   const handleAddDocTab = async () => {
-    const title = newDocTabTitle.trim() || `Trang ${theoryDocs.length + 2}`;
+    const title = newDocTabTitle.trim() || `Trang ${pageCount + 1}`;
+    if (renamingDocId === 'main') {
+      await updateLessonPatch(lesson.stt, { theory_docs: upsertMainMetaInDocs(theoryDocs, { title }) });
+      setRenamingDocId(null);
+      setNewDocTabTitle('');
+      setAddingDocTab(false);
+      showToast(`Đã đổi tên trang thành "${title}".`, 'success');
+      return;
+    }
     if (renamingDocId) {
       const nextDocs = theoryDocs.map((d) =>
         d.id === renamingDocId ? { ...d, title, updated_at: new Date().toISOString() } : d
@@ -992,23 +1024,37 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   };
 
   const openRenameDocDialog = () => {
-    const doc = theoryDocs.find((d) => d.id === activeDocTabId);
-    if (!doc) {
-      showToast('Trang "Bản chính" giữ nguyên tên.', 'info');
+    if (activeDocTabId === 'main') {
+      setRenamingDocId('main');
+      setNewDocTabTitle(mainTitle);
+      setAddingDocTab(true);
       return;
     }
+    const doc = visibleDocs.find((d) => d.id === activeDocTabId);
+    if (!doc) return;
     setRenamingDocId(doc.id);
     setNewDocTabTitle(doc.title);
     setAddingDocTab(true);
   };
 
   const handleDeleteDocTab = async (tabId: string) => {
-    // "Bản chính" always remains, so the lesson never drops below 1 page.
-    const nextDocs = theoryDocs.filter((d) => d.id !== tabId);
-    await updateLessonPatch(lesson.stt, { theory_docs: nextDocs });
+    const nextDocs = recordTabDeletionInDocs(theoryDocs, tabId);
+    const patch: Partial<Lesson> =
+      tabId === 'main' ? { theory_markdown: '', theory_docs: nextDocs } : { theory_docs: nextDocs };
+    await updateLessonPatch(lesson.stt, patch);
     if (activeDocTabId === tabId) {
-      setActiveDocTabId('main');
-      setDraftTheory(lesson.theory_markdown || '');
+      const remaining = visibleDocs.filter((d) => d.id !== tabId);
+      if (tabId !== 'main' && !mainHidden) {
+        setActiveDocTabId('main');
+        setDraftTheory(lesson.theory_markdown || '');
+      } else if (remaining.length > 0) {
+        setActiveDocTabId(remaining[0].id);
+        setDraftTheory(remaining[0].content || '');
+      } else {
+        setActiveDocTabId('');
+        setDraftTheory('');
+      }
+      setMarkdownEditorOpen(false);
     }
     showToast('Đã xóa trang.', 'info');
   };
@@ -1062,8 +1108,12 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
 
     const expectedType =
       mode === 'mcq_5' ? 'MCQ_SINGLE' : mode === 'tf_1' ? 'TRUE_FALSE_GROUP' : 'CLINICAL_CASE';
-    // Prefer the "Bản chính" page; fall back to the currently selected page.
-    const theoryForAi = (lesson.theory_markdown || '').trim() || (activeDocContent || '').trim();
+    // Use the currently selected theory tab; fallback to the first non-empty tab; empty string is also allowed.
+    const firstNonEmptyTab =
+      (!mainHidden && (lesson.theory_markdown || '').trim()) ||
+      visibleDocs.find((d) => (d.content || '').trim().length > 0)?.content?.trim() ||
+      '';
+    const theoryForAi = (activeDocContent || '').trim() || firstNonEmptyTab;
     const useGrounding = settings.enable_google_search_grounding !== false;
 
     const sessionSummaries: string[] = [];
@@ -1600,6 +1650,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
             <div className="flex items-center justify-between gap-1.5 pb-0.5 relative">
               {/* Multi-page sub-tab bar: Bản chính + extra pages + "+ Thêm trang" */}
               <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+                {!mainHidden && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1615,9 +1666,10 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   )}
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  Bản chính
+                  {mainTitle}
                 </button>
-                {theoryDocs.map((doc) => (
+                )}
+                {visibleDocs.map((doc) => (
                   <button
                     key={doc.id}
                     type="button"
@@ -1751,49 +1803,48 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreToolsOpen(false);
-                          openInlineMarkdownEditor();
-                        }}
-                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
-                        {isCoreReadOnlyMain ? 'Thêm bản Markdown riêng' : 'Nhập / Sửa bài giảng Markdown'}
-                      </button>
-                      <div className="border-t border-slate-100 dark:border-slate-800 pt-1 mt-1 space-y-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreToolsOpen(false);
-                            openRenameDocDialog();
-                          }}
-                          disabled={activeDocTabId === 'main'}
-                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
-                          Đổi tên trang
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreToolsOpen(false);
-                            if (activeDocTabId === 'main' || theoryDocs.length === 0) {
-                              showToast('Không thể xóa: bài phải còn ít nhất 1 trang (Bản chính được giữ lại).', 'info');
-                              return;
-                            }
-                            if (window.confirm('Xóa trang này? Thao tác không thể hoàn tác.')) {
-                              void handleDeleteDocTab(activeDocTabId);
-                            }
-                          }}
-                          disabled={activeDocTabId === 'main' || theoryDocs.length === 0}
-                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-[#b91c1c] dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Xóa trang
-                        </button>
-                      </div>
+                      {pageCount > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreToolsOpen(false);
+                              openInlineMarkdownEditor();
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
+                            Sửa nội dung trang này
+                          </button>
+                          <div className="border-t border-slate-100 dark:border-slate-800 pt-1 mt-1 space-y-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoreToolsOpen(false);
+                                openRenameDocDialog();
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-[#0f3d82] dark:text-teal-400" />
+                              Đổi tên trang
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoreToolsOpen(false);
+                                if (!activeDocTabId) return;
+                                if (window.confirm('Xóa trang lý thuyết này? Thao tác sẽ đồng bộ xóa trên mọi thiết bị.')) {
+                                  void handleDeleteDocTab(activeDocTabId);
+                                }
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold text-[#b91c1c] dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Xóa trang
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1900,8 +1951,38 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               canEditContent={!isCoreReadOnlyMain}
             />
 
+            {/* Empty State when user deleted all theory tabs */}
+            {pageCount === 0 && (
+              <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
+                <div className="w-11 h-11 rounded-2xl bg-[#f0f5ff] dark:bg-slate-800 text-[#0f3d82] dark:text-[#93c5fd] flex items-center justify-center mx-auto">
+                  <FileText className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Chưa có trang lý thuyết nào
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Bấm nút bên dưới để thêm trang lý thuyết mới (Markdown, giáo trình, ChatGPT, Gemini...).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingDocId(null);
+                    setNewDocTabTitle('');
+                    setNewDocTabContent('');
+                    setAddingDocTab(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-[#0f3d82] hover:bg-[#0b2f66] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Thêm trang
+                </button>
+              </div>
+            )}
+
             {/* MAIN CONTENT: Protected Verbatim Theory Content Card */}
-            {hasTheory && (
+            {pageCount > 0 && hasTheory && (
               <ContentProtection
                 label={`Lý thuyết STT ${lesson.stt}`}
                 className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 shadow-xs"
@@ -1935,7 +2016,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
             />
 
             {/* Clean Inline Verbatim Markdown Lecture Input / Editor Frame */}
-            {!zenMode && (
+            {!zenMode && pageCount > 0 && (
               <section
                 id="guide-markdown-editor"
                 ref={markdownEditorRef}

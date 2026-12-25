@@ -348,6 +348,7 @@ export interface UserSettings {
   lesson_highlights?: Record<string, LessonHighlightItem[]>;
   lesson_clozes?: Record<string, LessonClozeItem[]>;
   hidden_question_ids?: string[];
+  deleted_question_ids?: Record<string, string>;
   enable_google_search_grounding?: boolean;
 }
 

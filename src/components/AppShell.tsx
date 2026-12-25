@@ -126,7 +126,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     theme,
     toggleTheme,
     zenMode,
+    authLoading,
     syncState,
+    syncError,
+    lastSyncedAt,
+    forceCloudSync,
     user,
     devices,
     deviceLimitBlocked,
@@ -490,6 +494,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   const renderSyncPill = (compact = false) => {
+    if (authLoading) {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+          <RefreshCw className="w-3 h-3 animate-spin" />
+          {!compact && 'Đang khôi phục phiên...'}
+        </span>
+      );
+    }
     if (syncState === 'syncing') {
       return (
         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70">
@@ -499,10 +511,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       );
     }
     if (syncState === 'synced' && user) {
+      const hhmm = lastSyncedAt
+        ? new Date(lastSyncedAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+        : '';
       return (
         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/70">
           <span className="w-2 h-2 rounded-full bg-emerald-500" />
-          {compact ? 'Cloud' : 'Đã đồng bộ Cloud'}
+          {compact ? (hhmm || 'Cloud') : hhmm ? `Đã đồng bộ lúc ${hhmm}` : 'Đã đồng bộ'}
         </span>
       );
     }
@@ -516,10 +531,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
     if (syncState === 'error') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+        <button
+          type="button"
+          onClick={() => void forceCloudSync()}
+          title={syncError || 'Lỗi đồng bộ Cloud — bấm để thử lại'}
+          className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/60 cursor-pointer"
+        >
           <CloudOff className="w-3 h-3" />
-          {compact ? 'Lỗi' : 'Lỗi đồng bộ'}
-        </span>
+          {compact ? 'Thử lại' : 'Lỗi đồng bộ · Thử lại'}
+        </button>
       );
     }
     return (

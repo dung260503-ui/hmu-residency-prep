@@ -408,7 +408,7 @@ export async function POST(req: NextRequest) {
     const tryModels = buildModelFallbackChain(String(body.model || ''), isTheoryMode ? 'theory' : 'quiz');
 
     const theoryContext = lesson.theory_markdown?.trim()
-      ? `\n\n=== NỘI DUNG LÝ THUYẾT HIỆN CÓ CỦA BÀI HỌC (NGUỒN CHÍNH — trang "Bản chính" hoặc trang người học đang chọn) ===\n${lesson.theory_markdown.trim().slice(0, 14000)}\n=== HẾT LÝ THUYẾT ===\nBẮT BUỘC KHỚP LÝ THUYẾT: câu hỏi phải bám sát nội dung trên; mọi ngưỡng số liệu, tiêu chuẩn chẩn đoán, phân độ, liều thuốc và phác đồ phải THỐNG NHẤT với bài này, không tự đưa ngưỡng/phác đồ mâu thuẫn.`
+      ? `\n\n=== NỘI DUNG LÝ THUYẾT HIỆN CÓ CỦA BÀI HỌC (TAB LÝ THUYẾT ĐANG CHỌN) ===\n${lesson.theory_markdown.trim().slice(0, 14000)}\n=== HẾT LÝ THUYẾT ===\nBẮT BUỘC KHỚP LÝ THUYẾT: câu hỏi phải bám sát nội dung trên; mọi ngưỡng số liệu, tiêu chuẩn chẩn đoán, phân độ, liều thuốc và phác đồ phải THỐNG NHẤT với bài này, không tự đưa ngưỡng/phác đồ mâu thuẫn.`
       : '';
 
     const dedupBlock =

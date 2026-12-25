@@ -15,6 +15,34 @@ export const isSupabaseConfigured = Boolean(
 
 let browserClient: SupabaseClient | null = null;
 
+// Safe storage adapter that survives iOS Safari/PWA transient storage quirks without throwing
+const safeBrowserStorage =
+  typeof window !== 'undefined'
+    ? {
+        getItem: (key: string): string | null => {
+          try {
+            return window.localStorage.getItem(key);
+          } catch {
+            return null;
+          }
+        },
+        setItem: (key: string, value: string): void => {
+          try {
+            window.localStorage.setItem(key, value);
+          } catch {
+            // Ignore QuotaExceededError so auth flow never crashes
+          }
+        },
+        removeItem: (key: string): void => {
+          try {
+            window.localStorage.removeItem(key);
+          } catch {
+            // Ignore
+          }
+        },
+      }
+    : undefined;
+
 export function getSupabaseClient(): SupabaseClient | null {
   if (!isSupabaseConfigured) return null;
   if (!browserClient) {
@@ -23,6 +51,8 @@ export function getSupabaseClient(): SupabaseClient | null {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        flowType: 'pkce',
+        storage: safeBrowserStorage,
       },
     });
   }

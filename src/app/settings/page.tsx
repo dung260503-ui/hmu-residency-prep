@@ -46,6 +46,7 @@ import type { SubscriptionPlan, UserSettings } from '@/types';
 export default function SettingsPage() {
   const {
     supabaseConfigured,
+    authLoading,
     user,
     syncState,
     syncError,
@@ -301,18 +302,18 @@ export default function SettingsPage() {
             </div>
             <div>
               <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">
-                Đồng bộ Cloud Thời gian thực 24/7 (Cloud-First)
+                Đồng bộ Cloud giữa các thiết bị
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                Ưu tiên dữ liệu mới nhất trên Cloud khi đăng nhập và tự động cập nhật tức thì giữa iPhone, iPad &amp; máy tính qua Supabase Realtime.
+                Tự động đồng bộ lý thuyết đa trang, câu hỏi trắc nghiệm và tiến độ giữa điện thoại &amp; máy tính qua Supabase Realtime và mỗi khi quay lại ứng dụng.
               </p>
             </div>
           </div>
 
-          {/* 24/7 Auto-Sync Toggle Switch */}
+          {/* Auto-Sync Toggle Switch */}
           <label className="inline-flex items-center gap-2.5 cursor-pointer select-none px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
             <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Tự động đồng bộ 24/7
+              Tự động đồng bộ
             </span>
             <button
               id="toggle-auto-sync"
@@ -324,7 +325,7 @@ export default function SettingsPage() {
                 updateSettings({ auto_sync_enabled: next });
                 showToast(
                   next
-                    ? 'Đã BẬT Tự động đồng bộ Realtime 24/7!'
+                    ? 'Đã BẬT tự động đồng bộ Cloud!'
                     : 'Đã TẮT đồng bộ tự động (chuyển sang Chế độ Offline).',
                   'info'
                 );
@@ -348,21 +349,45 @@ export default function SettingsPage() {
           <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200">
             Chưa phát hiện biến môi trường Supabase. Ứng dụng đang chạy an toàn ở chế độ lưu cục bộ.
           </div>
+        ) : authLoading ? (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+            <Loader2 className="w-4 h-4 animate-spin text-[#0F3D82] dark:text-sky-400" />
+            <span>Đang khôi phục phiên đăng nhập...</span>
+          </div>
         ) : user ? (
           <div className="space-y-4">
-            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div
+              className={cn(
+                'rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3',
+                syncState === 'error'
+                  ? 'border-rose-200 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/25'
+                  : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30'
+              )}
+            >
               <div className="space-y-0.5">
                 <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4" />
                   Đang đăng nhập: <span className="font-mono">{user.email}</span>
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  Trạng thái: <strong className="uppercase">{syncState}</strong>
-                  {lastSyncedAt && ` · Lần cuối: ${new Date(lastSyncedAt).toLocaleTimeString('vi-VN')}`}
+                <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Trạng thái:{' '}
+                  <strong>
+                    {syncState === 'syncing'
+                      ? 'Đang đồng bộ...'
+                      : syncState === 'synced'
+                        ? lastSyncedAt
+                          ? `Đã đồng bộ lúc ${new Date(lastSyncedAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`
+                          : 'Đã đồng bộ'
+                        : syncState === 'error'
+                          ? 'Lỗi đồng bộ'
+                          : syncState === 'offline'
+                            ? 'Chế độ Offline'
+                            : 'Lưu cục bộ'}
+                  </strong>
                 </div>
                 {syncError && (
                   <div className="mt-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-3 py-2 text-xs text-rose-800 dark:text-rose-200">
-                    <strong>Chi tiết lỗi:</strong> {syncError}
+                    <strong>Lỗi đồng bộ:</strong> {syncError}
                   </div>
                 )}
               </div>
@@ -370,10 +395,15 @@ export default function SettingsPage() {
                 <button
                   type="button"
                   onClick={forceCloudSync}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer',
+                    syncState === 'error'
+                      ? 'border-rose-300 dark:border-rose-700 bg-[#b91c1c] text-white hover:bg-[#991b1b]'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+                  )}
                 >
                   <RefreshCw className={cn('w-3.5 h-3.5', syncState === 'syncing' && 'animate-spin')} />
-                  Đồng bộ ngay
+                  {syncState === 'error' ? 'Thử lại' : 'Đồng bộ ngay'}
                 </button>
                 <button
                   type="button"

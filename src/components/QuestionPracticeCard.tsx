@@ -45,8 +45,6 @@ export function QuestionPracticeCard({
   onDeleted,
 }: QuestionPracticeCardProps) {
   const {
-    isAdmin,
-    isCoreQuestion,
     progress,
     hiddenQuestionIdSet,
     recordAnswer,
@@ -56,7 +54,6 @@ export function QuestionPracticeCard({
     openAiTutor,
     showToast,
   } = useApp();
-  const isLockedCore = !isAdmin && (Boolean(question.is_core) || isCoreQuestion(question.id));
   const qProgress = progress[question.id];
   const isBookmarked = Boolean(qProgress?.is_bookmarked);
   const isHiddenEasy = hiddenQuestionIdSet.has(question.id);
@@ -219,6 +216,16 @@ export function QuestionPracticeCard({
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>AI</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteOpen(true)}
+            title="Xóa câu hỏi này khỏi bài học"
+            aria-label={`Xóa Câu ${index + 1}`}
+            className="inline-flex items-center justify-center px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-rose-300 dark:hover:border-rose-800 hover:text-[#b91c1c] dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -541,18 +548,6 @@ export function QuestionPracticeCard({
               Làm lại
             </button>
           </div>
-        )}
-
-        {!isLockedCore && (
-          <button
-            type="button"
-            onClick={() => setConfirmDeleteOpen(true)}
-            title="Xóa câu hỏi này khỏi bài học"
-            aria-label={`Xóa Câu ${index + 1}`}
-            className="p-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-[#b91c1c] hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer ml-auto"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
         )}
       </div>
 
