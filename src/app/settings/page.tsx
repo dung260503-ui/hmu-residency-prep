@@ -46,7 +46,7 @@ import type { SubscriptionPlan, UserSettings } from '@/types';
 export default function SettingsPage() {
   const {
     supabaseConfigured,
-    authLoading,
+    authLoading: sessionLoading,
     user,
     syncState,
     syncError,
@@ -349,7 +349,7 @@ export default function SettingsPage() {
           <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200">
             Chưa phát hiện biến môi trường Supabase. Ứng dụng đang chạy an toàn ở chế độ lưu cục bộ.
           </div>
-        ) : authLoading ? (
+        ) : sessionLoading ? (
           <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
             <Loader2 className="w-4 h-4 animate-spin text-[#0F3D82] dark:text-sky-400" />
             <span>Đang khôi phục phiên đăng nhập...</span>
