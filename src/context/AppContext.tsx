@@ -243,6 +243,8 @@ interface AppContextValue {
   syncError: string | null;
   lastSyncedAt: string | null;
   cloudQuestionCount: number | null;
+  clearSecondaryLocalCache: () => { ok: boolean; freedMb: number; message: string };
+  getLocalStorageUsageMb: () => number;
   signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
   signUpWithEmail: (email: string, password: string) => Promise<{ error?: string; message?: string }>;
   signInWithGoogle: () => Promise<{ error?: string }>;
@@ -269,7 +271,7 @@ interface AppContextValue {
   deleteCustomLesson: (stt: string) => Promise<void>;
 
   // Question & progress actions
-  upsertQuestions: (newQuestions: Question[]) => Promise<void>;
+  upsertQuestions: (newQuestions: Question[]) => Promise<{ ok: boolean; savedCount: number; cloudTotal: number | null; error?: string; localSaved: boolean }>;
   deleteQuestion: (questionId: string) => Promise<void>;
   deleteQuestionsBatch: (ids: string[]) => Promise<{ deletedCount: number; syncedToCloud: boolean }>;
   recordAnswer: (questionId: string, lessonStt: string, isCorrect: boolean) => Promise<UserQuestionProgress>;
@@ -303,6 +305,7 @@ interface AppContextValue {
   geminiApiKey: string;
   setGeminiApiKey: (key: string) => void;
   exportFullBackup: () => FullBackupPayload;
+  exportFullBackupWithCloud: () => Promise<FullBackupPayload>;
   restoreFullBackup: (backup: FullBackupPayload) => Promise<void>;
 
   // Theme, Zen Mode, Guide & Global Modals
@@ -446,6 +449,66 @@ function safeSetLocalStorageItem(key: string, value: string, onQuotaError?: () =
       console.warn(`localStorage write failed for ${key}:`, err);
     }
     return false;
+  }
+}
+
+function measureLocalStorageMb(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    let totalChars = 0;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      const v = localStorage.getItem(k) || '';
+      totalChars += k.length + v.length;
+    }
+    // UTF-16: ~2 bytes per char
+    return Number(((totalChars * 2) / (1024 * 1024)).toFixed(2));
+  } catch {
+    return 0;
+  }
+}
+
+async function ensureFreshJwt(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  step: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { data: sessData } = await client.auth.getSession();
+    const sess = sessData.session;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (sess?.access_token && (!sess.expires_at || sess.expires_at > nowSec + 30)) {
+      return { ok: true };
+    }
+    const { data: refreshed, error: refErr } = await client.auth.refreshSession();
+    if (refreshed.session?.access_token) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: `[${step}] ${refErr?.message || 'Phiên JWT chưa sẵn sàng hoặc đã hết hạn — hãy thử lại hoặc đăng nhập lại.'}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatSupabaseError(step, err),
+    };
+  }
+}
+
+async function fetchExactCloudQuestionCount(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId: string
+): Promise<number | null> {
+  try {
+    const { count, error } = await client
+      .from('questions')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId);
+    if (!error && typeof count === 'number') return count;
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -843,7 +906,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js').then((reg) => reg.update().catch(() => {})).catch(() => {});
     }
   }, []);
 
@@ -965,22 +1028,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const client = getSupabaseClient();
       const activeUser = userRef.current;
-      if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
-        if (activeUser && settingsRef.current.auto_sync_enabled !== false) {
-          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
-        }
-        return { ok: false, error: 'Đang offline hoặc chưa bật đồng bộ.' };
+      if (!client || !activeUser) {
+        return { ok: false, error: '[upsert:lessons] Chưa đăng nhập tài khoản Cloud.' };
       }
+
+      const jwt = await ensureFreshJwt(client, 'upsert:lessons');
+      if (!jwt.ok) {
+        setSyncError(jwt.error || '[upsert:lessons] Phiên JWT hết hạn.');
+        setSyncState('error');
+        return { ok: false, error: jwt.error };
+      }
+
       setSyncState('syncing');
       try {
         let res = await client
           .from('lessons')
-          .upsert(buildLessonCloudRow(activeUser.id, updated, true), { onConflict: 'user_id,stt' });
+          .upsert(buildLessonCloudRow(activeUser.id, updated, true), { onConflict: 'user_id,stt' })
+          .select('stt');
 
         if (res.error && isMissingColumnError(res.error)) {
           res = await client
             .from('lessons')
-            .upsert(buildLessonCloudRow(activeUser.id, updated, false), { onConflict: 'user_id,stt' });
+            .upsert(buildLessonCloudRow(activeUser.id, updated, false), { onConflict: 'user_id,stt' })
+            .select('stt');
         }
 
         if (res.error) {
@@ -990,7 +1060,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           persistPendingQueues();
           setSyncError(errText);
           setSyncState('error');
-          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+          return { ok: false, error: errText };
+        }
+        if (!Array.isArray(res.data) || res.data.length === 0) {
+          const errText = '[upsert:lessons] Supabase không xác nhận dòng đã lưu (có thể bị RLS chặn).';
+          pendingLessonSttsRef.current.add(updated.stt);
+          persistPendingQueues();
+          setSyncError(errText);
+          setSyncState('error');
           return { ok: false, error: errText };
         }
         pendingLessonSttsRef.current.delete(updated.stt);
@@ -1005,11 +1082,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         persistPendingQueues();
         setSyncError(errText);
         setSyncState('error');
-        showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
         return { ok: false, error: errText };
       }
     },
-    [persistPendingQueues, showToast, warnStorageQuotaExceeded]
+    [persistPendingQueues, warnStorageQuotaExceeded]
   );
 
   // Register device & single-session ID in Supabase (Admin has UNLIMITED devices & NEVER gets kicked!)
@@ -1131,10 +1207,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // 2. Zero-Loss Smart Merge (Admin) & Immutable Core Master Inheritance + Strict Isolation (Students)
   const pullOrSeedCloudData = useCallback(
-    async (activeUser: User) => {
+    async (activeUser: User, options?: { force?: boolean }) => {
       const client = getSupabaseClient();
       if (!client) return { ok: false, error: 'Chưa cấu hình Supabase.' };
-      if (settingsRef.current.auto_sync_enabled === false) {
+      if (!options?.force && settingsRef.current.auto_sync_enabled === false) {
         setSyncState('offline');
         return { ok: true };
       }
@@ -1187,15 +1263,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       let currentSyncStep = 'pull:session';
       try {
         // Ensure a valid authenticated JWT is attached before querying RLS-protected tables (avoid anon 42501)
-        const { data: sessCheck } = await client.auth.getSession();
-        if (!sessCheck.session?.access_token) {
-          const { data: refreshed } = await client.auth.refreshSession();
-          if (!refreshed.session?.access_token) {
-            const msg = '[pull:session] Phiên JWT chưa sẵn sàng hoặc đã hết hạn — vui lòng thử lại hoặc đăng nhập lại.';
-            setSyncState('error');
-            setSyncError(msg);
-            return { ok: false, error: msg };
-          }
+        const jwt = await ensureFreshJwt(client, 'pull:session');
+        if (!jwt.ok) {
+          const msg = jwt.error || '[pull:session] Phiên JWT chưa sẵn sàng hoặc đã hết hạn.';
+          setSyncState('error');
+          setSyncError(msg);
+          return { ok: false, error: msg };
         }
 
         currentSyncStep = 'pull:lessons';
@@ -1725,37 +1798,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (questionsToPushBack.length > 0) {
               const uniquePush = Array.from(new Map(questionsToPushBack.map((q) => [q.id, q])).values());
               persistPendingQueues();
-              let pushedNewCount = 0;
-              for (let idx = 0; idx < uniquePush.length; idx += 100) {
-                const chunk = uniquePush.slice(idx, idx + 100);
-                const { error: pbErr } = await client.from('questions').upsert(
-                  chunk.map((q) => ({
-                    user_id: activeUser.id,
-                    id: q.id,
-                    lesson_stt: q.lesson_stt,
-                    type: q.type,
-                    stem: q.stem,
-                    payload: q.payload,
-                    source_citation: q.reference || q.source_citation || '',
-                    difficulty: q.difficulty || 'medium',
-                    updated_at: q.updated_at || new Date().toISOString(),
-                  })),
-                  { onConflict: 'user_id,id' }
-                );
+              for (let idx = 0; idx < uniquePush.length; idx += 50) {
+                const chunk = uniquePush.slice(idx, idx + 50);
+                const { data: pbData, error: pbErr } = await client
+                  .from('questions')
+                  .upsert(
+                    chunk.map((q) => ({
+                      user_id: activeUser.id,
+                      id: q.id,
+                      lesson_stt: q.lesson_stt,
+                      type: q.type,
+                      stem: q.stem,
+                      payload: q.payload,
+                      source_citation: q.reference || q.source_citation || '',
+                      difficulty: q.difficulty || 'medium',
+                      updated_at: q.updated_at || new Date().toISOString(),
+                    })),
+                    { onConflict: 'user_id,id' }
+                  )
+                  .select('id');
                 if (pbErr) {
                   const errText = formatSupabaseError('pushBack:questions', pbErr);
                   if (!pushBackError) pushBackError = errText;
+                } else if (!Array.isArray(pbData) || pbData.length !== chunk.length) {
+                  const errText = `[pushBack:questions] Supabase chỉ xác nhận ${Array.isArray(pbData) ? pbData.length : 0}/${chunk.length} câu.`;
+                  if (!pushBackError) pushBackError = errText;
                 } else {
-                  for (const q of chunk) {
-                    if (!cloudById.has(q.id)) pushedNewCount += 1;
-                    pendingQuestionIdsRef.current.delete(q.id);
-                  }
+                  for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
                 }
               }
               persistPendingQueues();
-              if (pushedNewCount > 0) {
-                setCloudQuestionCount(cloudQs.length + pushedNewCount);
-              }
+              const exactAfterPush = await fetchExactCloudQuestionCount(client, activeUser.id);
+              if (exactAfterPush !== null) setCloudQuestionCount(exactAfterPush);
             }
           }
 
@@ -2005,22 +2079,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const flushPendingSync = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     const client = getSupabaseClient();
     const activeUser = userRef.current;
-    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
+    if (!client || !activeUser) {
       return { ok: true };
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return { ok: false, error: 'Đang offline — chưa thể đẩy thay đổi lên Cloud.' };
     }
 
-    const { data: sessCheck } = await client.auth.getSession();
-    if (!sessCheck.session?.access_token) {
-      const { data: refreshed } = await client.auth.refreshSession();
-      if (!refreshed.session?.access_token) {
-        return {
-          ok: false,
-          error: '[flush:session] Phiên JWT chưa sẵn sàng hoặc đã hết hạn — chưa đẩy thay đổi lên Cloud.',
-        };
-      }
+    const jwt = await ensureFreshJwt(client, 'flush:session');
+    if (!jwt.ok) {
+      setSyncState('error');
+      setSyncError(jwt.error || '[flush:session] Phiên JWT hết hạn.');
+      return { ok: false, error: jwt.error };
     }
 
     let firstError: string | null = null;
@@ -2040,46 +2110,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (qIds.length > 0) {
       const qIdSet = new Set(qIds);
       const toPush = questionsRef.current.filter((q) => qIdSet.has(q.id));
-      if (toPush.length > 0) {
-        for (let i = 0; i < toPush.length; i += 100) {
-          const chunk = toPush.slice(i, i + 100);
-          const { error } = await client.from('questions').upsert(
-            chunk.map((q) => ({
-              user_id: activeUser.id,
-              id: q.id,
-              lesson_stt: q.lesson_stt,
-              type: q.type,
-              stem: q.stem,
-              payload: q.payload,
-              source_citation: q.reference || q.source_citation || '',
-              difficulty: q.difficulty || 'medium',
-              updated_at: q.updated_at || new Date().toISOString(),
-            })),
-            { onConflict: 'user_id,id' }
-          );
+      const existingIdsInLocal = new Set(toPush.map((q) => q.id));
+      // Clean orphan pending IDs that no longer exist locally
+      for (const id of qIds) {
+        if (!existingIdsInLocal.has(id)) pendingQuestionIdsRef.current.delete(id);
+      }
+      for (let i = 0; i < toPush.length; i += 50) {
+        const chunk = toPush.slice(i, i + 50);
+        try {
+          const { data, error } = await client
+            .from('questions')
+            .upsert(
+              chunk.map((q) => ({
+                user_id: activeUser.id,
+                id: q.id,
+                lesson_stt: q.lesson_stt,
+                type: q.type,
+                stem: q.stem,
+                payload: q.payload,
+                source_citation: q.reference || q.source_citation || '',
+                difficulty: q.difficulty || 'medium',
+                updated_at: q.updated_at || new Date().toISOString(),
+              })),
+              { onConflict: 'user_id,id' }
+            )
+            .select('id');
           if (error) {
             if (!firstError) firstError = formatSupabaseError('flush:questions', error);
+          } else if (!Array.isArray(data) || data.length !== chunk.length) {
+            if (!firstError) {
+              firstError = `[flush:questions] Supabase chỉ xác nhận ${Array.isArray(data) ? data.length : 0}/${chunk.length} câu.`;
+            }
           } else {
             for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
           }
+        } catch (err) {
+          if (!firstError) firstError = formatSupabaseError('flush:questions', err);
         }
-      } else {
-        pendingQuestionIdsRef.current.clear();
       }
     }
 
     const delQIds = Array.from(pendingDeletedQIdsRef.current);
     for (let i = 0; i < delQIds.length; i += 100) {
       const chunk = delQIds.slice(i, i + 100);
-      const { error } = await client
-        .from('questions')
-        .delete()
-        .eq('user_id', activeUser.id)
-        .in('id', chunk);
-      if (error) {
-        if (!firstError) firstError = formatSupabaseError('flush:delete_questions', error);
-      } else {
-        for (const id of chunk) pendingDeletedQIdsRef.current.delete(id);
+      try {
+        const { error } = await client
+          .from('questions')
+          .delete()
+          .eq('user_id', activeUser.id)
+          .in('id', chunk);
+        if (error) {
+          if (!firstError) firstError = formatSupabaseError('flush:delete_questions', error);
+        } else {
+          for (const id of chunk) pendingDeletedQIdsRef.current.delete(id);
+        }
+      } catch (err) {
+        if (!firstError) firstError = formatSupabaseError('flush:delete_questions', err);
       }
     }
 
@@ -2087,14 +2173,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     for (const qId of progIds) {
       const item = progressRef.current[qId];
       if (item) {
-        const { error } = await client.from('user_question_progress').upsert(
-          { user_id: activeUser.id, ...item, updated_at: new Date().toISOString() },
-          { onConflict: 'user_id,question_id' }
-        );
-        if (error) {
-          if (!firstError) firstError = formatSupabaseError('flush:user_question_progress', error);
-        } else {
-          pendingProgressIdsRef.current.delete(qId);
+        try {
+          const { error } = await client.from('user_question_progress').upsert(
+            { user_id: activeUser.id, ...item, updated_at: new Date().toISOString() },
+            { onConflict: 'user_id,question_id' }
+          );
+          if (error) {
+            if (!firstError) firstError = formatSupabaseError('flush:user_question_progress', error);
+          } else {
+            pendingProgressIdsRef.current.delete(qId);
+          }
+        } catch (err) {
+          if (!firstError) firstError = formatSupabaseError('flush:user_question_progress', err);
         }
       } else {
         pendingProgressIdsRef.current.delete(qId);
@@ -2123,27 +2213,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           enable_google_search_grounding: cur.enable_google_search_grounding === true,
         },
       };
-      const { error } = await client.from('user_settings').upsert(
-        {
-          user_id: activeUser.id,
-          exam_date: cur.exam_date,
-          daily_goal: cur.daily_goal,
-          gemini_model: cur.gemini_model,
-          global_master_prompt: cur.global_master_prompt || '',
-          auto_sync_enabled: true,
-          study_plan: studyPlanWithProfile,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
-      if (error) {
-        if (!firstError) firstError = formatSupabaseError('flush:user_settings', error);
-      } else {
-        pendingSettingsSyncRef.current = false;
+      try {
+        const { error } = await client.from('user_settings').upsert(
+          {
+            user_id: activeUser.id,
+            exam_date: cur.exam_date,
+            daily_goal: cur.daily_goal,
+            gemini_model: cur.gemini_model,
+            global_master_prompt: cur.global_master_prompt || '',
+            auto_sync_enabled: cur.auto_sync_enabled !== false,
+            study_plan: studyPlanWithProfile,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id' }
+        );
+        if (error) {
+          if (!firstError) firstError = formatSupabaseError('flush:user_settings', error);
+        } else {
+          pendingSettingsSyncRef.current = false;
+        }
+      } catch (err) {
+        if (!firstError) firstError = formatSupabaseError('flush:user_settings', err);
       }
     }
 
     persistPendingQueues();
+    const exactCount = await fetchExactCloudQuestionCount(client, activeUser.id);
+    if (exactCount !== null) setCloudQuestionCount(exactCount);
+
     if (firstError) {
       setSyncState('error');
       setSyncError(firstError);
@@ -2628,18 +2725,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       // 2. Save a per-UID safety snapshot in localStorage when NOT explicitly wiping for account switch
       if (activeUid && (!wantWipe || remainingPending > 0)) {
-        // Only write duplicate per-UID backup when quota allows (never jeopardize primary storage)
-        safeSetLocalStorageItem(
-          `hmu_prep_backup_${activeUid}`,
-          JSON.stringify({
-            savedAt: new Date().toISOString(),
-            lessons: lessonsRef.current,
-            questions: questionsRef.current,
-            progress: progressRef.current,
-            settings: settingsRef.current,
-          }),
-          warnStorageQuotaExceeded
-        );
+        // Only write duplicate per-UID backup when plenty of quota headroom remains (< 2.5 MB)
+        if (measureLocalStorageMb() < 2.5) {
+          safeSetLocalStorageItem(
+            `hmu_prep_backup_${activeUid}`,
+            JSON.stringify({
+              savedAt: new Date().toISOString(),
+              lessons: lessonsRef.current,
+              questions: questionsRef.current,
+              progress: progressRef.current,
+              settings: settingsRef.current,
+            })
+          );
+        }
       }
 
       const client = getSupabaseClient();
@@ -2728,7 +2826,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       showToast(`Chưa kéo dữ liệu vì lỗi đẩy lên: ${msg}`, 'error');
       return;
     }
-    const res = await pullOrSeedCloudData(userRef.current);
+    const res = await pullOrSeedCloudData(userRef.current, { force: true });
     if (res?.ok) {
       showToast('Đã đồng bộ dữ liệu mới nhất từ Supabase Cloud.', 'success');
     } else if (res?.error) {
@@ -2761,9 +2859,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       setPublishingCore(true);
       try {
+        // Merge 100% paged questions from Supabase with local so Core Snapshot never drops questions > 1000 rows
+        const mergedQuestions = [...questionsRef.current];
+        const byId = new Map<string, Question>(mergedQuestions.map((q) => [q.id, q]));
+        const delMap = settingsRef.current.deleted_question_ids || {};
+        const PAGE_SIZE = 1000;
+        let from = 0;
+        while (true) {
+          const { data, error } = await client
+            .from('questions')
+            .select('*')
+            .eq('user_id', activeUser.id)
+            .order('id', { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (error || !Array.isArray(data)) break;
+          for (const row of data as Record<string, unknown>[]) {
+            const qId = String(row.id || '');
+            if (!qId || delMap[qId] || byId.has(qId)) continue;
+            byId.set(qId, {
+              id: qId,
+              lesson_stt: String(row.lesson_stt || ''),
+              type: row.type,
+              stem: String(row.stem || ''),
+              payload: row.payload,
+              reference: String(row.source_citation || ''),
+              source_citation: String(row.source_citation || ''),
+              difficulty: (row.difficulty as Question['difficulty']) || 'medium',
+              created_at: row.created_at ? String(row.created_at) : undefined,
+              updated_at: row.updated_at ? String(row.updated_at) : undefined,
+            } as Question);
+          }
+          if (data.length < PAGE_SIZE) break;
+          from += PAGE_SIZE;
+        }
         const snapshot = buildCoreCatalogSnapshot(
           lessonsRef.current,
-          questionsRef.current,
+          Array.from(byId.values()),
           activeUser.email || 'admin'
         );
         const res = await publishCoreCatalogToCloud(client, activeUser.id, snapshot);
@@ -3008,7 +3139,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Question & Progress mutations (Append-Only on Core for Students, Full Control for Admin!)
   const upsertQuestions = useCallback(
-    async (newQuestions: Question[]) => {
+    async (
+      newQuestions: Question[]
+    ): Promise<{ ok: boolean; savedCount: number; cloudTotal: number | null; error?: string; localSaved: boolean }> => {
       const adminNow = isAdminRef.current;
       const sanitized: Question[] = [];
       let blockedCount = 0;
@@ -3034,11 +3167,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (blockedCount > 0 && sanitized.length === 0) {
-        showToast(
-          'Không thể sửa hoặc ghi đè câu hỏi thuộc Bản cứng Core của Admin! Bạn chỉ có thể thêm câu mới.',
-          'error'
-        );
-        return;
+        const msg = 'Không thể sửa hoặc ghi đè câu hỏi thuộc Bản cứng Core của Admin! Bạn chỉ có thể thêm câu mới.';
+        showToast(msg, 'error');
+        return { ok: false, savedCount: 0, cloudTotal: null, error: msg, localSaved: false };
+      }
+      if (sanitized.length === 0) {
+        return { ok: true, savedCount: 0, cloudTotal: null, localSaved: true };
       }
 
       const map = new Map(questionsRef.current.map((q) => [q.id, q]));
@@ -3050,7 +3184,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setQuestions(nextAll);
 
       // Immediately persist questions locally & enqueue pending sync (warn clearly on QuotaExceededError)
-      safeSetLocalStorageItem(
+      const localSaved = safeSetLocalStorageItem(
         STORAGE_KEYS.QUESTIONS,
         JSON.stringify(nextAll),
         warnStorageQuotaExceeded
@@ -3060,44 +3194,82 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const client = getSupabaseClient();
       const activeUser = userRef.current;
-      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false && sanitized.length > 0) {
-        setSyncState('syncing');
-        try {
-          const { error } = await client.from('questions').upsert(
-            sanitized.map((q) => ({
-              user_id: activeUser.id,
-              id: q.id,
-              lesson_stt: q.lesson_stt,
-              type: q.type,
-              stem: q.stem,
-              payload: q.payload,
-              source_citation: q.reference || q.source_citation || '',
-              difficulty: q.difficulty || 'medium',
-              updated_at: q.updated_at || new Date().toISOString(),
-            })),
-            { onConflict: 'user_id,id' }
-          );
-          if (error) {
-            setSyncError(formatSupabaseError('upsert:questions', error));
-            setSyncState('error');
-            showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
-          } else {
-            for (const q of sanitized) pendingQuestionIdsRef.current.delete(q.id);
-            persistPendingQueues();
-            setSyncError(null);
-            setSyncState('synced');
-            setLastSyncedAt(new Date().toISOString());
-          }
-        } catch (err) {
-          setSyncError(formatSupabaseError('upsert:questions', err));
-          setSyncState('error');
-          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
-        }
-      } else if (sanitized.length > 0 && activeUser) {
-        showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+      if (!client || !activeUser) {
+        return {
+          ok: false,
+          savedCount: 0,
+          cloudTotal: null,
+          error: '[upsert:questions] Chưa đăng nhập tài khoản Cloud.',
+          localSaved,
+        };
       }
+
+      // Write-Through: ALWAYS write directly to Supabase when logged in (never blocked by auto_sync_enabled!)
+      const jwt = await ensureFreshJwt(client, 'upsert:questions');
+      if (!jwt.ok) {
+        const errMsg = jwt.error || '[upsert:questions] Phiên JWT đã hết hạn.';
+        setSyncError(errMsg);
+        setSyncState('error');
+        return { ok: false, savedCount: 0, cloudTotal: null, error: errMsg, localSaved };
+      }
+
+      setSyncState('syncing');
+      let confirmedCount = 0;
+      let firstError: string | null = null;
+      try {
+        for (let i = 0; i < sanitized.length; i += 50) {
+          const chunk = sanitized.slice(i, i + 50);
+          const { data, error } = await client
+            .from('questions')
+            .upsert(
+              chunk.map((q) => ({
+                user_id: activeUser.id,
+                id: q.id,
+                lesson_stt: q.lesson_stt,
+                type: q.type,
+                stem: q.stem,
+                payload: q.payload,
+                source_citation: q.reference || q.source_citation || '',
+                difficulty: q.difficulty || 'medium',
+                updated_at: q.updated_at || new Date().toISOString(),
+              })),
+              { onConflict: 'user_id,id' }
+            )
+            .select('id');
+
+          if (error) {
+            if (!firstError) firstError = formatSupabaseError('upsert:questions', error);
+          } else if (!Array.isArray(data) || data.length !== chunk.length) {
+            const returned = Array.isArray(data) ? data.length : 0;
+            if (!firstError) {
+              firstError = `[upsert:questions] Supabase chỉ xác nhận ${returned}/${chunk.length} câu (có thể bị RLS chặn).`;
+            }
+          } else {
+            confirmedCount += data.length;
+            for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
+          }
+        }
+      } catch (err) {
+        if (!firstError) firstError = formatSupabaseError('upsert:questions', err);
+      }
+
+      persistPendingQueues();
+      const cloudTotal = await fetchExactCloudQuestionCount(client, activeUser.id);
+      if (cloudTotal !== null) setCloudQuestionCount(cloudTotal);
+
+      if (firstError || confirmedCount < sanitized.length) {
+        const errMsg = firstError || `[upsert:questions] Chỉ lưu được ${confirmedCount}/${sanitized.length} câu lên Cloud.`;
+        setSyncError(errMsg);
+        setSyncState('error');
+        return { ok: false, savedCount: confirmedCount, cloudTotal, error: errMsg, localSaved };
+      }
+
+      setSyncError(null);
+      setSyncState('synced');
+      setLastSyncedAt(new Date().toISOString());
+      return { ok: true, savedCount: confirmedCount, cloudTotal, localSaved };
     },
-    [showToast]
+    [persistPendingQueues, showToast, warnStorageQuotaExceeded]
   );
 
   const deleteQuestion = useCallback(
@@ -3123,7 +3295,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const client = getSupabaseClient();
       const activeUser = userRef.current;
-      if (client && activeUser && settingsRef.current.auto_sync_enabled !== false) {
+      if (client && activeUser) {
+        const jwt = await ensureFreshJwt(client, 'delete:questions');
+        if (!jwt.ok) {
+          pendingDeletedQIdsRef.current.add(questionId);
+          persistPendingQueues();
+          setSyncError(jwt.error || '[delete:questions] Phiên JWT hết hạn.');
+          setSyncState('error');
+          return;
+        }
         setSyncState('syncing');
         try {
           const { error: delErr } = await client
@@ -3237,10 +3417,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // 3. Push to Supabase in chunks of 100 + 1 single user_settings upsert
       const client = getSupabaseClient();
       const activeUser = userRef.current;
-      if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
-        if (activeUser) {
-          showToast('Đã xóa trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
-        }
+      if (!client || !activeUser) {
+        return { deletedCount: uniqueIds.length, syncedToCloud: false };
+      }
+
+      const jwt = await ensureFreshJwt(client, 'delete:questions');
+      if (!jwt.ok) {
+        setSyncError(jwt.error || '[delete:questions] Phiên JWT hết hạn.');
+        setSyncState('error');
         return { deletedCount: uniqueIds.length, syncedToCloud: false };
       }
 
@@ -3311,6 +3495,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { deletedCount: uniqueIds.length, syncedToCloud: false };
       }
 
+      const exactAfterDel = await fetchExactCloudQuestionCount(client, activeUser.id);
+      if (exactAfterDel !== null) setCloudQuestionCount(exactAfterDel);
       setSyncError(null);
       setSyncState('synced');
       setLastSyncedAt(new Date().toISOString());
@@ -3456,7 +3642,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const client = getSupabaseClient();
     const activeUser = userRef.current;
-    if (client && activeUser && nextSettings.auto_sync_enabled !== false) {
+    if (client && activeUser) {
       const studyPlanWithProfile = {
         ...(nextSettings.study_plan || DEFAULT_SETTINGS.study_plan),
         _ui_profile: {
@@ -3484,7 +3670,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             daily_goal: nextSettings.daily_goal,
             gemini_model: nextSettings.gemini_model,
             global_master_prompt: nextSettings.global_master_prompt || '',
-            auto_sync_enabled: true,
+            auto_sync_enabled: nextSettings.auto_sync_enabled !== false,
             study_plan: studyPlanWithProfile,
             updated_at: new Date().toISOString(),
           },
@@ -3504,12 +3690,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (res.error) {
           pendingSettingsSyncRef.current = true;
+          persistPendingQueues();
           setSyncError(formatSupabaseError('upsert:user_settings', res.error));
           setSyncState('error');
         } else {
           pendingSettingsSyncRef.current = false;
+          persistPendingQueues();
           setSyncError(null);
           setLastSyncedAt(new Date().toISOString());
+          // When user turns background auto-sync back ON, immediately flush & pull!
+          if (safePatch.auto_sync_enabled === true) {
+            void flushPendingSync().then((fRes) => {
+              if (fRes.ok && userRef.current) void pullOrSeedCloudData(userRef.current, { force: true });
+            });
+          }
         }
       } catch (err) {
         pendingSettingsSyncRef.current = true;
@@ -3518,8 +3712,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } else if (nextSettings.auto_sync_enabled !== false) {
       pendingSettingsSyncRef.current = true;
+      persistPendingQueues();
     }
-  }, []);
+  }, [flushPendingSync, persistPendingQueues, pullOrSeedCloudData]);
 
   const toggleHideQuestion = useCallback(
     async (questionId: string) => {
@@ -3837,19 +4032,120 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {}
   }, []);
 
+  const getLocalStorageUsageMb = useCallback((): number => measureLocalStorageMb(), []);
+
+  const clearSecondaryLocalCache = useCallback((): { ok: boolean; freedMb: number; message: string } => {
+    const pending = getPendingCount();
+    if (pending > 0) {
+      return {
+        ok: false,
+        freedMb: 0,
+        message: `Còn ${pending} mục chưa đồng bộ lên Cloud — hãy đồng bộ xong trước khi dọn cache.`,
+      };
+    }
+    const before = measureLocalStorageMb();
+    try {
+      const secondaryKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (
+          k.startsWith('hmu_prep_backup_') ||
+          k === 'hmu_prep_core_catalog_v1' ||
+          k === 'hmu_discovered_gemini_models_v1' ||
+          k === STORAGE_KEYS.SEC_LOGS
+        ) {
+          secondaryKeys.push(k);
+        }
+      }
+      for (const k of secondaryKeys) localStorage.removeItem(k);
+    } catch {}
+    const after = measureLocalStorageMb();
+    const freedMb = Number(Math.max(0, before - after).toFixed(2));
+    return {
+      ok: true,
+      freedMb,
+      message:
+        freedMb > 0
+          ? `Đã dọn ~${freedMb} MB cache thừa (giữ nguyên toàn bộ bài học, câu hỏi & phiên đăng nhập).`
+          : 'Không có cache thừa đáng kể để dọn.',
+    };
+  }, [getPendingCount]);
+
   const exportFullBackup = useCallback((): FullBackupPayload => {
     return {
       version: '2.0.0',
       exported_at: new Date().toISOString(),
-      lessons,
-      questions,
-      progress,
+      lessons: lessonsRef.current,
+      questions: questionsRef.current,
+      progress: progressRef.current,
       exam_sessions: examSessions,
-      settings,
-      study_activity: studyActivity,
+      settings: settingsRef.current,
+      study_activity: activityRef.current,
       question_reports: questionReports,
     };
-  }, [lessons, questions, progress, examSessions, settings, studyActivity, questionReports]);
+  }, [examSessions, questionReports]);
+
+  // Cloud-backed full export: fetches 100% paged questions from Supabase (.range) + merges unsynced local items
+  const exportFullBackupWithCloud = useCallback(async (): Promise<FullBackupPayload> => {
+    const base = exportFullBackup();
+    const client = getSupabaseClient();
+    const activeUser = userRef.current;
+    if (!client || !activeUser) return base;
+
+    try {
+      const jwt = await ensureFreshJwt(client, 'export:session');
+      if (!jwt.ok) return base;
+
+      const cloudQuestions: Question[] = [];
+      const PAGE_SIZE = 1000;
+      let from = 0;
+      while (true) {
+        const { data, error } = await client
+          .from('questions')
+          .select('*')
+          .eq('user_id', activeUser.id)
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (error || !Array.isArray(data)) break;
+        for (const row of data as Record<string, unknown>[]) {
+          cloudQuestions.push({
+            id: String(row.id || ''),
+            lesson_stt: String(row.lesson_stt || ''),
+            type: row.type,
+            stem: String(row.stem || ''),
+            payload: row.payload,
+            reference: String(row.source_citation || ''),
+            source_citation: String(row.source_citation || ''),
+            difficulty: (row.difficulty as Question['difficulty']) || 'medium',
+            created_at: row.created_at ? String(row.created_at) : undefined,
+            updated_at: row.updated_at ? String(row.updated_at) : undefined,
+          } as Question);
+        }
+        if (data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
+
+      if (cloudQuestions.length > 0) {
+        const delMap = settingsRef.current.deleted_question_ids || {};
+        const byId = new Map<string, Question>();
+        for (const q of cloudQuestions) {
+          if (q.id && !delMap[q.id]) byId.set(q.id, q);
+        }
+        for (const lq of base.questions) {
+          if (!lq?.id || delMap[lq.id]) continue;
+          const prev = byId.get(lq.id);
+          const prevMs = prev?.updated_at ? new Date(prev.updated_at).getTime() : 0;
+          const lqMs = lq.updated_at ? new Date(lq.updated_at).getTime() : 0;
+          if (!prev || lqMs >= prevMs) byId.set(lq.id, lq);
+        }
+        return { ...base, questions: Array.from(byId.values()) };
+      }
+    } catch {
+      // Fallback to local snapshot if offline
+    }
+    return base;
+  }, [exportFullBackup]);
 
   const restoreFullBackup = useCallback(
     async (backup: FullBackupPayload) => {
@@ -4127,6 +4423,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncError,
       lastSyncedAt,
       cloudQuestionCount,
+      clearSecondaryLocalCache,
+      getLocalStorageUsageMb,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
@@ -4166,6 +4464,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       geminiApiKey,
       setGeminiApiKey,
       exportFullBackup,
+      exportFullBackupWithCloud,
       restoreFullBackup,
       theme,
       toggleTheme,
@@ -4225,6 +4524,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncError,
       lastSyncedAt,
       cloudQuestionCount,
+      clearSecondaryLocalCache,
+      getLocalStorageUsageMb,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
@@ -4264,6 +4565,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       geminiApiKey,
       setGeminiApiKey,
       exportFullBackup,
+      exportFullBackupWithCloud,
       restoreFullBackup,
       theme,
       toggleTheme,

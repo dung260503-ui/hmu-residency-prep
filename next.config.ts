@@ -24,6 +24,20 @@ const nextConfig: NextConfig = {
           { key: "Cache-Control", value: "no-store, max-age=0" },
         ],
       },
+      {
+        source: "/sw.js",
+        headers: [
+          ...SECURITY_HEADERS,
+          { key: "Cache-Control", value: "no-store, no-cache, must-revalidate, max-age=0" },
+        ],
+      },
+      {
+        source: "/manifest.json",
+        headers: [
+          ...SECURITY_HEADERS,
+          { key: "Cache-Control", value: "no-cache, max-age=0, must-revalidate" },
+        ],
+      },
     ];
   },
   turbopack: {

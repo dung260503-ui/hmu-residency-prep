@@ -52,6 +52,8 @@ export default function SettingsPage() {
     syncError,
     lastSyncedAt,
     cloudQuestionCount,
+    clearSecondaryLocalCache,
+    getLocalStorageUsageMb,
     questions,
     signInWithEmail,
     signUpWithEmail,
@@ -60,6 +62,7 @@ export default function SettingsPage() {
     signOut,
     forceCloudSync,
     exportFullBackup,
+    exportFullBackupWithCloud,
     geminiApiKey,
     setGeminiApiKey,
     settings,
@@ -288,14 +291,14 @@ export default function SettingsPage() {
     <div className="space-y-6 max-w-4xl pb-12 sm:pb-10">
       <div>
         <p className="text-xs font-mono font-semibold uppercase tracking-wider text-teal-700 dark:text-teal-400 mb-1">
-          Tài khoản · Đồng bộ 24/7 · Cấu hình AI · Thiết bị &amp; Gói VIP
+          Tài khoản · Đồng bộ Cloud · Cấu hình AI · Thiết bị &amp; Gói VIP
         </p>
         <h1 className="font-editorial text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-100">
           Tài Khoản &amp; Cài Đặt Hệ Thống
         </h1>
       </div>
 
-      {/* 1. SUPABASE CLOUD SYNC 24/7 & AUTO-SYNC TOGGLE */}
+      {/* 1. SUPABASE CLOUD SYNC & AUTO-SYNC TOGGLE */}
       <section
         id="guide-cloud-sync"
         className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4 shadow-2xs"
@@ -310,15 +313,15 @@ export default function SettingsPage() {
                 Đồng bộ Cloud giữa các thiết bị
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                Tự động đồng bộ lý thuyết đa trang, câu hỏi trắc nghiệm và tiến độ giữa điện thoại &amp; máy tính qua Supabase Realtime và mỗi khi quay lại ứng dụng.
+                Mọi thao tác tạo/sửa/xóa đều ghi thẳng lên Supabase ngay lập tức khi đăng nhập. Công tắc bên phải bật/tắt tự động kéo nền giữa các thiết bị.
               </p>
             </div>
           </div>
 
-          {/* Auto-Sync Toggle Switch */}
+          {/* Background Auto-Sync Toggle Switch */}
           <label className="inline-flex items-center gap-2.5 cursor-pointer select-none px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
             <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Tự động đồng bộ
+              Tự động kéo nền
             </span>
             <button
               id="toggle-auto-sync"
@@ -327,11 +330,11 @@ export default function SettingsPage() {
               aria-checked={autoSyncOn}
               onClick={() => {
                 const next = !autoSyncOn;
-                updateSettings({ auto_sync_enabled: next });
+                void updateSettings({ auto_sync_enabled: next });
                 showToast(
                   next
-                    ? 'Đã BẬT tự động đồng bộ Cloud!'
-                    : 'Đã TẮT đồng bộ tự động (chuyển sang Chế độ Offline).',
+                    ? 'Đã BẬT tự động kéo nền & đang đồng bộ với Cloud!'
+                    : 'Đã tắt tự động kéo nền (thao tác tạo/sửa/xóa vẫn ghi thẳng lên Cloud).',
                   'info'
                 );
               }}
@@ -349,6 +352,73 @@ export default function SettingsPage() {
             </button>
           </label>
         </div>
+
+        {/* Warning Banner when background auto-sync is OFF */}
+        {user && !autoSyncOn && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+            <span>
+              <strong>Lưu ý:</strong> Tự động kéo nền đang tắt — máy này sẽ không tự nhận thay đổi từ thiết bị khác cho tới khi bạn bấm Đồng bộ.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void updateSettings({ auto_sync_enabled: true });
+                showToast('Đã bật lại đồng bộ tự động & đang đồng bộ ngay!', 'success');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#0F3D82] text-white font-semibold cursor-pointer shrink-0"
+            >
+              Bật lại đồng bộ
+            </button>
+          </div>
+        )}
+
+        {/* Always-visible diagnostics strip: Cloud / Local / Pending / Storage MB + Vercel Build SHA */}
+        {(() => {
+          const storageMb = getLocalStorageUsageMb();
+          const nearQuota = storageMb > 3.5;
+          const buildSha = (process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || '').slice(0, 7) || 'local';
+          return (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span>
+                  Cloud: <strong className="text-slate-900 dark:text-slate-100">{cloudQuestionCount !== null ? `${cloudQuestionCount} câu` : '—'}</strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Máy: <strong className="text-slate-900 dark:text-slate-100">{questions.length} câu</strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Chờ đẩy:{' '}
+                  <strong className={unsyncedCount > 0 ? 'text-[#b91c1c] dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                    {unsyncedCount}
+                  </strong>
+                </span>
+                <span>·</span>
+                <span className={nearQuota ? 'text-[#b91c1c] dark:text-amber-400 font-bold' : ''}>
+                  Bộ nhớ máy: ~{storageMb.toFixed(2)} MB / 5 MB
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {nearQuota && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = clearSecondaryLocalCache();
+                      showToast(res.message, res.ok ? 'success' : 'error');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-sans text-[11px] font-semibold cursor-pointer"
+                  >
+                    Dọn cache thừa
+                  </button>
+                )}
+                <span className="px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
+                  Build: {buildSha}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {!supabaseConfigured ? (
           <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200">
@@ -369,7 +439,7 @@ export default function SettingsPage() {
                   : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30'
               )}
             >
-              <div className="space-y-0.5">
+              <div className="space-y-1 flex-1 min-w-[220px]">
                 <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4" />
                   Đang đăng nhập: <span className="font-mono">{user.email}</span>
@@ -386,23 +456,41 @@ export default function SettingsPage() {
                         : syncState === 'error'
                           ? 'Lỗi đồng bộ'
                           : syncState === 'offline'
-                            ? 'Chế độ Offline'
+                            ? 'Tắt tự động kéo nền'
                             : 'Lưu cục bộ'}
                   </strong>
                 </div>
-                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 tabular-nums pt-0.5">
-                  Cloud: <strong>{cloudQuestionCount !== null ? `${cloudQuestionCount} câu` : '—'}</strong>
-                  {' · '}
-                  Máy: <strong>{questions.length} câu</strong>
-                  {' · '}
-                  Chờ đẩy:{' '}
-                  <strong className={unsyncedCount > 0 ? 'text-[#b91c1c] dark:text-rose-400' : ''}>
-                    {unsyncedCount}
-                  </strong>
-                </div>
                 {syncError && (
-                  <div className="mt-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-3 py-2 text-xs text-rose-800 dark:text-rose-200">
-                    <strong>Lỗi đồng bộ:</strong> {syncError}
+                  <div className="mt-2 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-3 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-2">
+                    <div>
+                      <strong>Lỗi đồng bộ Cloud:</strong> <span className="font-mono break-all">{syncError}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void forceCloudSync()}
+                        className="px-2.5 py-1 rounded-lg bg-[#b91c1c] hover:bg-[#991b1b] text-white font-semibold cursor-pointer"
+                      >
+                        Thử lưu lại lên Cloud
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const payload = await exportFullBackupWithCloud();
+                          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `hmu-prep-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                          a.click();
+                          URL.revokeObjectURL(url);
+                          showToast(`Đã tải Backup JSON (${payload.questions.length} câu hỏi)!`, 'success');
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#0F3D82] hover:bg-[#0b2f66] text-white font-semibold cursor-pointer"
+                      >
+                        Tải file Backup JSON ngay
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -458,8 +546,8 @@ export default function SettingsPage() {
                       </p>
                       <button
                         type="button"
-                        onClick={() => {
-                          const payload = exportFullBackup();
+                        onClick={async () => {
+                          const payload = await exportFullBackupWithCloud();
                           const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
                           const url = URL.createObjectURL(blob);
                           const a = document.createElement('a');
@@ -467,7 +555,7 @@ export default function SettingsPage() {
                           a.download = `hmu-prep-backup-${new Date().toISOString().slice(0, 10)}.json`;
                           a.click();
                           URL.revokeObjectURL(url);
-                          showToast('Đã tải xuống file Backup JSON an toàn!', 'success');
+                          showToast(`Đã tải xuống file Backup JSON an toàn (${payload.questions.length} câu hỏi)!`, 'success');
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F3D82] text-white text-xs font-semibold cursor-pointer"
                       >

@@ -136,6 +136,11 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     progress,
     hiddenQuestionIdSet,
     user,
+    syncState,
+    syncError,
+    unsyncedCount,
+    forceCloudSync,
+    exportFullBackupWithCloud,
     settings,
     geminiApiKey,
     isAdmin,
@@ -268,6 +273,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   const [selectedQIds, setSelectedQIds] = useState<Set<string>>(() => new Set());
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [cloudWriteBannerError, setCloudWriteBannerError] = useState<string | null>(null);
 
   // Per-lesson reading position memory (remembers exact scrollY, tab, doc tab, and case across visits)
   const LESSON_READING_POS_KEY = 'hmu_lesson_reading_pos_v1';
@@ -1216,8 +1222,12 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     const runningPool = [...lessonQuestions];
     const allRejectedHints: string[] = [];
     let savedTotal = 0;
+    let cloudConfirmedTotal = 0;
+    let latestCloudTotal: number | null = null;
+    let cloudWriteErr: string | null = null;
     let blockedDupTotal = 0;
     let aiShortfallCount = 0;
+    setCloudWriteBannerError(null);
 
     setAiLoading(mode);
     if (mode !== 'case_1') setGenProgress({ done: 0, total: requestedCount });
@@ -1298,9 +1308,14 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       }
 
       if (toSave.length > 0) {
-        await upsertQuestions(toSave);
+        const writeRes = await upsertQuestions(toSave);
         runningPool.push(...toSave);
         savedTotal += toSave.length;
+        cloudConfirmedTotal += writeRes.savedCount;
+        if (writeRes.cloudTotal !== null) latestCloudTotal = writeRes.cloudTotal;
+        if (!writeRes.ok && writeRes.error && !cloudWriteErr) {
+          cloudWriteErr = writeRes.error;
+        }
       }
       if (mode !== 'case_1') {
         setGenProgress({ done: Math.min(savedTotal, requestedCount), total: requestedCount });
@@ -1342,19 +1357,29 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
         reasonParts.push('AI trả về ít hơn yêu cầu');
       }
       const dupSuffix = reasonParts.length > 0 ? ` (${reasonParts.join(', ')})` : '';
-      const toastTone = savedTotal < requestedCount ? 'info' : 'success';
       if (mode === 'mcq_5') {
         if (quizFilter === 'TRUE_FALSE_GROUP') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu MCQ mới${dupSuffix}`, toastTone);
       } else if (mode === 'tf_1') {
         if (quizFilter === 'MCQ_SINGLE') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu Đúng/Sai mới${dupSuffix}`, toastTone);
       } else {
         setActiveCaseIdx(clinicalCases.length);
         setCaseCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} Case lâm sàng mới${dupSuffix}`, toastTone);
+      }
+
+      if (cloudWriteErr || (user && cloudConfirmedTotal < savedTotal)) {
+        const errMsg = cloudWriteErr || `[upsert:questions] Chỉ xác nhận ${cloudConfirmedTotal}/${savedTotal} câu lên Supabase Cloud.`;
+        setCloudWriteBannerError(errMsg);
+        showToast(`CHƯA LƯU ĐƯỢC LÊN CLOUD: ${errMsg}`, 'error');
+      } else if (user) {
+        const totalText = latestCloudTotal !== null ? ` · Tổng Cloud: ${latestCloudTotal} câu` : '';
+        showToast(
+          `Đã lưu vĩnh viễn lên Cloud (+${cloudConfirmedTotal} câu${totalText})${dupSuffix}`,
+          savedTotal < requestedCount ? 'info' : 'success'
+        );
+      } else {
+        showToast(`Đã tạo ${savedTotal}/${requestedCount} câu (chưa đăng nhập Cloud)${dupSuffix}`, 'info');
       }
     } catch (err) {
       const base = err instanceof Error ? err.message : 'Không thể sinh câu hỏi bằng AI.';
@@ -1626,6 +1651,29 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   <Flag className={cn('w-3 h-3', lesson.is_uncertain && 'fill-current')} />
                   <span>{lesson.is_uncertain ? 'Cần ôn' : 'Chưa chắc'}</span>
                 </button>
+
+                {user && (
+                  syncState === 'syncing' ? (
+                    <span className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-[#0f3d82] dark:text-sky-300 text-[11px] font-semibold whitespace-nowrap shrink-0">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Đang lưu...
+                    </span>
+                  ) : syncState === 'error' || unsyncedCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => void forceCloudSync()}
+                      title={syncError || 'Có thay đổi chưa lưu lên Cloud — bấm để thử lưu lại'}
+                      className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 text-[#b91c1c] dark:text-rose-300 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Chưa lưu Cloud ({Math.max(unsyncedCount, 1)})
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold whitespace-nowrap shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      Cloud OK
+                    </span>
+                  )
+                )}
 
                 <button
                   type="button"
@@ -2405,7 +2453,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100"
                 >
                   <StickyNote className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                  Ghi chú cá nhân (đồng bộ Cloud Realtime 24/7)
+                  Ghi chú cá nhân (đồng bộ Cloud)
                 </label>
                 <span className="text-xs font-medium text-slate-400 flex items-center gap-1">
                   {notesSaveState === 'saving' && (
@@ -2439,6 +2487,48 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
         {/* ============================================================ */}
         {activeTab === 'quiz' && (
           <ContentProtection label={`Trắc nghiệm STT ${lesson.stt}`} className="space-y-4">
+            {(cloudWriteBannerError || (syncState === 'error' && syncError)) && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 p-3.5 space-y-2 text-xs text-rose-900 dark:text-rose-200"
+              >
+                <div className="font-bold text-[#b91c1c] dark:text-rose-300">
+                  Cảnh báo: Chưa xác nhận lưu lên Supabase Cloud!
+                </div>
+                <div className="font-mono text-[11px] break-all">
+                  {cloudWriteBannerError || syncError}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await forceCloudSync();
+                      setCloudWriteBannerError(null);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#b91c1c] hover:bg-[#991b1b] text-white font-semibold cursor-pointer"
+                  >
+                    Thử lưu lại lên Cloud
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const payload = await exportFullBackupWithCloud();
+                      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `hmu-prep-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      showToast(`Đã tải file Backup JSON (${payload.questions.length} câu hỏi)!`, 'success');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#0f3d82] hover:bg-[#0b2f66] text-white font-semibold cursor-pointer"
+                  >
+                    Tải file Backup JSON ngay
+                  </button>
+                </div>
+              </div>
+            )}
             {/* Compact Top Row: Filter pills + single '+ Tạo / Nhập đề' drawer toggle */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-1.5">

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hmu-residency-prep-v3-static';
+const CACHE_NAME = 'hmu-residency-prep-v4-static';
 const PRECACHE_ASSETS = [
   '/manifest.json',
   '/icons/icon-192.png',
