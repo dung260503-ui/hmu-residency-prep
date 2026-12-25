@@ -419,6 +419,14 @@ function isMissingColumnError(err: { code?: string; message?: string } | null): 
   return err.code === '42703' || err.code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache');
 }
 
+function formatSupabaseError(step: string, err: unknown): string {
+  const e = err as { code?: string; message?: string; details?: string } | null;
+  const code = e?.code ? `(${e.code}) ` : '';
+  const msg = e?.message || (err instanceof Error ? err.message : 'Lỗi không xác định');
+  const detail = e?.details ? ` — ${e.details}` : '';
+  return `[${step}] ${code}${msg}${detail}`;
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [lessons, setLessons] = useState<Lesson[]>(() =>
     SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }))
@@ -855,7 +863,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (res.error) {
         console.error('Lesson cloud sync error:', res.error);
         pendingLessonSttsRef.current.add(updated.stt);
-        setSyncError(res.error.message || 'Không lưu được bài học lên Cloud.');
+        setSyncError(formatSupabaseError('upsert:lessons', res.error));
         setSyncState('error');
       } else {
         pendingLessonSttsRef.current.delete(updated.stt);
@@ -865,7 +873,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       pendingLessonSttsRef.current.add(updated.stt);
-      setSyncError(err instanceof Error ? err.message : 'Mất kết nối khi đồng bộ bài học.');
+      setSyncError(formatSupabaseError('upsert:lessons', err));
       setSyncState('error');
     }
   }, []);
@@ -976,6 +984,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             user_id: activeUser.id,
             email: activeUser.email || '',
             plan: 'free',
+            ai_quota_monthly: 0,
             active_session_id: mySessionId,
             updated_at: new Date().toISOString(),
           });
@@ -1038,7 +1047,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSettings(freshSettings);
       }
 
+      let currentSyncStep = 'pull:session';
       try {
+        // Ensure a valid authenticated JWT is attached before querying RLS-protected tables (avoid anon 42501)
+        const { data: sessCheck } = await client.auth.getSession();
+        if (!sessCheck.session?.access_token) {
+          const { data: refreshed } = await client.auth.refreshSession();
+          if (!refreshed.session?.access_token) {
+            const msg = '[pull:session] Phiên JWT chưa sẵn sàng hoặc đã hết hạn — vui lòng thử lại hoặc đăng nhập lại.';
+            setSyncState('error');
+            setSyncError(msg);
+            return { ok: false, error: msg };
+          }
+        }
+
+        currentSyncStep = 'pull:lessons';
         const [
           lessonsRes,
           questionsRes,
@@ -1079,7 +1102,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           fetchLatestCoreCatalog(client),
         ]);
 
-        if (lessonsRes.error) throw lessonsRes.error;
+        if (lessonsRes.error) throw Object.assign(new Error(lessonsRes.error.message), lessonsRes.error, { _step: 'select:lessons' });
 
         if (coreCatalog) {
           setCoreCatalogMeta(extractCoreMeta(coreCatalog));
@@ -1197,7 +1220,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   { onConflict: 'user_id,stt' }
                 );
             }
-            if (seedRes.error) throw seedRes.error;
+            if (seedRes.error) throw Object.assign(new Error(seedRes.error.message), seedRes.error, { _step: 'seed:lessons' });
           }
 
           const seedQuestionsToUpload: Question[] = !isOwnerAccount
@@ -1705,23 +1728,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             .catch(() => {});
         }
 
-        await registerDeviceAndSession(activeUser);
+        // Secondary tables (device/subscription) must never block study-data sync
+        await registerDeviceAndSession(activeUser).catch(() => {});
         setSyncState('synced');
         setSyncError(null);
         setLastSyncedAt(new Date().toISOString());
         return { ok: true };
       } catch (err: unknown) {
-        const eObj = err as { code?: string; message?: string };
-        const rawMsg = eObj?.message || (err instanceof Error ? err.message : 'Lỗi không xác định');
-        const code = eObj?.code || '';
-        const friendly =
-          code === '42501' || rawMsg.toLowerCase().includes('permission denied')
-            ? 'Supabase báo thiếu quyền GRANT (mã 42501). Hãy chạy lệnh GRANT trong Supabase SQL Editor rồi bấm Đồng bộ ngay.'
-            : `${code ? `[${code}] ` : ''}${rawMsg}`;
-        console.error('Supabase sync error:', err);
+        const eObj = err as { _step?: string; code?: string; message?: string; details?: string };
+        const step = eObj?._step || currentSyncStep;
+        const exactError = formatSupabaseError(step, err);
+        console.error('Supabase sync error:', step, err);
         setSyncState('error');
-        setSyncError(friendly);
-        return { ok: false, error: friendly };
+        setSyncError(exactError);
+        return { ok: false, error: exactError };
       } finally {
         pullInFlightRef.current = false;
       }
@@ -2663,7 +2683,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
         if (error) {
           for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
-          setSyncError(error.message || 'Không lưu được câu hỏi lên Cloud.');
+          setSyncError(formatSupabaseError('upsert:questions', error));
           setSyncState('error');
         } else {
           for (const q of sanitized) pendingQuestionIdsRef.current.delete(q.id);
@@ -2749,7 +2769,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             { onConflict: 'user_id' }
           );
           if (setErr) {
-            setSyncError(setErr.message || 'Không đồng bộ được trạng thái xóa câu hỏi.');
+            setSyncError(formatSupabaseError('upsert:user_settings', setErr));
             setSyncState('error');
           } else {
             pendingSettingsSyncRef.current = false;
@@ -2759,7 +2779,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         } catch (err) {
           pendingDeletedQIdsRef.current.add(questionId);
-          setSyncError(err instanceof Error ? err.message : 'Mất kết nối khi đồng bộ xóa câu hỏi.');
+          setSyncError(formatSupabaseError('delete:questions', err));
           setSyncState('error');
         }
       } else {
@@ -2788,7 +2808,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       if (error) {
         pendingProgressIdsRef.current.add(item.question_id);
-        setSyncError(error.message || 'Không đồng bộ được tiến độ làm bài.');
+        setSyncError(formatSupabaseError('upsert:user_question_progress', error));
         setSyncState('error');
       } else {
         pendingProgressIdsRef.current.delete(item.question_id);
@@ -2798,7 +2818,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       pendingProgressIdsRef.current.add(item.question_id);
-      setSyncError(err instanceof Error ? err.message : 'Mất kết nối khi đồng bộ tiến độ.');
+      setSyncError(formatSupabaseError('upsert:user_question_progress', err));
       setSyncState('error');
     }
   }, []);
@@ -2954,7 +2974,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (res.error) {
           pendingSettingsSyncRef.current = true;
-          setSyncError(res.error.message || 'Không đồng bộ được cài đặt lên Cloud.');
+          setSyncError(formatSupabaseError('upsert:user_settings', res.error));
           setSyncState('error');
         } else {
           pendingSettingsSyncRef.current = false;
@@ -2963,7 +2983,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err) {
         pendingSettingsSyncRef.current = true;
-        setSyncError(err instanceof Error ? err.message : 'Mất kết nối khi đồng bộ cài đặt.');
+        setSyncError(formatSupabaseError('upsert:user_settings', err));
         setSyncState('error');
       }
     } else if (nextSettings.auto_sync_enabled !== false) {
