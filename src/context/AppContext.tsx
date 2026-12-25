@@ -598,6 +598,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const showToast = useCallback((message: string, tone: 'success' | 'info' | 'error' = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
   const warnStorageQuotaExceeded = useCallback(() => {
     const now = Date.now();
     if (now - lastQuotaWarnMsRef.current < 15_000) return;
@@ -635,14 +643,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => { progressRef.current = progress; }, [progress]);
   useEffect(() => { settingsRef.current = settings; }, [settings]);
   useEffect(() => { activityRef.current = studyActivity; }, [studyActivity]);
-
-  const showToast = useCallback((message: string, tone: 'success' | 'info' | 'error' = 'info') => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
-  }, []);
 
   const triggerGuideHighlight = useCallback((targetId: string, label: string) => {
     setGuideHighlight({ targetId, label, expiresAt: Date.now() + 9000 });
@@ -1261,6 +1261,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       let currentSyncStep = 'pull:session';
+      let pushBackError: string | null = null;
       try {
         // Ensure a valid authenticated JWT is attached before querying RLS-protected tables (avoid anon 42501)
         const jwt = await ensureFreshJwt(client, 'pull:session');
@@ -1690,7 +1691,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setLessons(mergedCloudLessons);
           resolvedLessonsForAdminAutoPublish = mergedCloudLessons;
 
-          let pushBackError: string | null = null;
           if (lessonsToPushBack.length > 0) {
             for (const l of lessonsToPushBack) {
               const lRes = await syncLessonToCloud(l);
@@ -1858,7 +1858,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const existingMs = existing?.last_answered_at ? new Date(existing.last_answered_at).getTime() : 0;
               const incomingMs = incoming.last_answered_at ? new Date(incoming.last_answered_at).getTime() : 0;
               if (!existing || incomingMs >= existingMs || incoming.attempts > existing.attempts) {
-                pMap[row.question_id] = incoming;
+                pMap[qId] = incoming;
               }
             }
             progressRef.current = pMap;
