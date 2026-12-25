@@ -46,6 +46,7 @@ import type { SubscriptionPlan, UserSettings } from '@/types';
 export default function SettingsPage() {
   const {
     supabaseConfigured,
+    hydrated,
     authLoading: sessionLoading,
     user,
     syncState,
@@ -101,12 +102,18 @@ export default function SettingsPage() {
   const [loadingModels, setLoadingModels] = useState(false);
   const [customModelDraft, setCustomModelDraft] = useState('');
   const [signOutModalOpen, setSignOutModalOpen] = useState(false);
+  const [localStorageMb, setLocalStorageMb] = useState<number>(0);
 
   const DISCOVERED_MODELS_STORAGE_KEY = 'hmu_discovered_gemini_models_v1';
 
   useEffect(() => {
     setKeyDraft(geminiApiKey);
   }, [geminiApiKey]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    setLocalStorageMb(getLocalStorageUsageMb());
+  }, [hydrated, lastSyncedAt, unsyncedCount, getLocalStorageUsageMb]);
 
   useEffect(() => {
     try {
@@ -374,8 +381,7 @@ export default function SettingsPage() {
 
         {/* Always-visible diagnostics strip: Cloud / Local / Pending / Storage MB + Vercel Build SHA */}
         {(() => {
-          const storageMb = getLocalStorageUsageMb();
-          const nearQuota = storageMb > 3.5;
+          const nearQuota = localStorageMb > 3.5;
           const buildSha = (process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || '').slice(0, 7) || 'local';
           return (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
@@ -396,15 +402,20 @@ export default function SettingsPage() {
                 </span>
                 <span>·</span>
                 <span className={nearQuota ? 'text-[#b91c1c] dark:text-amber-400 font-bold' : ''}>
-                  Bộ nhớ máy: ~{storageMb.toFixed(2)} MB / 5 MB
+                  Cache cài đặt (localStorage): ~{localStorageMb.toFixed(2)} MB / 5 MB
+                </span>
+                <span>·</span>
+                <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                  Dữ liệu chính: IndexedDB
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                {nearQuota && (
+                {nearQuota && unsyncedCount === 0 && (
                   <button
                     type="button"
                     onClick={() => {
                       const res = clearSecondaryLocalCache();
+                      setLocalStorageMb(getLocalStorageUsageMb());
                       showToast(res.message, res.ok ? 'success' : 'error');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-sans text-[11px] font-semibold cursor-pointer"
@@ -497,7 +508,10 @@ export default function SettingsPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={forceCloudSync}
+                  onClick={async () => {
+                    await forceCloudSync();
+                    setLocalStorageMb(getLocalStorageUsageMb());
+                  }}
                   className={cn(
                     'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer',
                     syncState === 'error'

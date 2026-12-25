@@ -28,6 +28,7 @@ import { SEED_LESSONS, SEED_LESSONS_META, SEED_QUESTIONS } from '@/data/seed_les
 import { BENCHMARK_LECTURES_BY_STT } from '@/data/benchmark_lectures';
 import { calculateNextProgress, rateCardAnki } from '@/lib/spacedRepetition';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
+import { idbGet, idbRemove, idbSet } from '@/lib/localCacheDb';
 import {
   DEFAULT_GLOBAL_MASTER_PROMPT,
   GLOBAL_MASTER_PROMPT_VERSION,
@@ -437,14 +438,43 @@ function isQuotaExceededError(err: unknown): boolean {
   );
 }
 
+function purgeSecondaryLocalStorageKeys(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (
+        k.startsWith('hmu_prep_backup_') ||
+        k === 'hmu_prep_core_catalog_v1' ||
+        k === 'hmu_discovered_gemini_models_v1' ||
+        k === STORAGE_KEYS.SEC_LOGS
+      ) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+  } catch {
+    // ignore
+  }
+}
+
 function safeSetLocalStorageItem(key: string, value: string, onQuotaError?: () => void): boolean {
   try {
     localStorage.setItem(key, value);
     return true;
   } catch (err) {
     if (isQuotaExceededError(err)) {
-      console.warn(`localStorage quota exceeded while saving ${key}`);
-      onQuotaError?.();
+      // Auto-purge secondary bloat keys and retry ONCE before alarming the user
+      purgeSecondaryLocalStorageKeys();
+      try {
+        localStorage.setItem(key, value);
+        return true;
+      } catch {
+        console.warn(`localStorage quota exceeded while saving ${key} even after cleanup`);
+        onQuotaError?.();
+      }
     } else {
       console.warn(`localStorage write failed for ${key}:`, err);
     }
@@ -721,70 +751,189 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  // 1. Hydrate from localStorage + register Service Worker
+  // 1. Hydrate light keys synchronously from localStorage & heavy keys asynchronously from IndexedDB (with safe migration)
   useEffect(() => {
-    try {
-      const devId = getOrCreateDeviceId();
-      setCurrentDeviceId(devId);
+    let cancelled = false;
 
+    const hydrate = async () => {
       try {
-        const rawPending = localStorage.getItem(STORAGE_KEYS.PENDING_SYNC);
-        if (rawPending) {
-          const parsedPending = JSON.parse(rawPending) as {
-            lessons?: string[];
-            questions?: string[];
-            deletedQuestions?: string[];
-            progress?: string[];
-            settings?: boolean;
-          };
-          if (Array.isArray(parsedPending.lessons)) {
-            pendingLessonSttsRef.current = new Set(parsedPending.lessons);
-          }
-          if (Array.isArray(parsedPending.questions)) {
-            pendingQuestionIdsRef.current = new Set(parsedPending.questions);
-          }
-          if (Array.isArray(parsedPending.deletedQuestions)) {
-            pendingDeletedQIdsRef.current = new Set(parsedPending.deletedQuestions);
-          }
-          if (Array.isArray(parsedPending.progress)) {
-            pendingProgressIdsRef.current = new Set(parsedPending.progress);
-          }
-          pendingSettingsSyncRef.current = Boolean(parsedPending.settings);
-          setUnsyncedCount(
-            pendingLessonSttsRef.current.size +
+        // --- A. Light keys (sync from localStorage) ---
+        const devId = getOrCreateDeviceId();
+        setCurrentDeviceId(devId);
+
+        let initialPendingCount = 0;
+        try {
+          const rawPending = localStorage.getItem(STORAGE_KEYS.PENDING_SYNC);
+          if (rawPending) {
+            const parsedPending = JSON.parse(rawPending) as {
+              lessons?: string[];
+              questions?: string[];
+              deletedQuestions?: string[];
+              progress?: string[];
+              settings?: boolean;
+            };
+            if (Array.isArray(parsedPending.lessons)) {
+              pendingLessonSttsRef.current = new Set(parsedPending.lessons);
+            }
+            if (Array.isArray(parsedPending.questions)) {
+              pendingQuestionIdsRef.current = new Set(parsedPending.questions);
+            }
+            if (Array.isArray(parsedPending.deletedQuestions)) {
+              pendingDeletedQIdsRef.current = new Set(parsedPending.deletedQuestions);
+            }
+            if (Array.isArray(parsedPending.progress)) {
+              pendingProgressIdsRef.current = new Set(parsedPending.progress);
+            }
+            pendingSettingsSyncRef.current = Boolean(parsedPending.settings);
+            initialPendingCount =
+              pendingLessonSttsRef.current.size +
               pendingQuestionIdsRef.current.size +
               pendingDeletedQIdsRef.current.size +
               pendingProgressIdsRef.current.size +
-              (pendingSettingsSyncRef.current ? 1 : 0)
-          );
-        }
-      } catch {}
-
-      const rawLessons = localStorage.getItem(STORAGE_KEYS.LESSONS);
-      if (rawLessons) {
-        const merged = mergeWithSeedLessons(JSON.parse(rawLessons));
-        lessonsRef.current = merged;
-        setLessons(merged);
-      }
-
-      let hydratedDeletedQMap: Record<string, string> = {};
-      try {
-        const rawSetPre = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-        if (rawSetPre) {
-          const parsedPre = JSON.parse(rawSetPre);
-          if (parsedPre?.deleted_question_ids && typeof parsedPre.deleted_question_ids === 'object') {
-            hydratedDeletedQMap = parsedPre.deleted_question_ids as Record<string, string>;
+              (pendingSettingsSyncRef.current ? 1 : 0);
+            setUnsyncedCount(initialPendingCount);
           }
-        }
-      } catch {}
+        } catch {}
 
-      const rawQuestions = localStorage.getItem(STORAGE_KEYS.QUESTIONS);
-      if (rawQuestions) {
-        const parsedQ = JSON.parse(rawQuestions);
-        if (Array.isArray(parsedQ)) {
+        let hydratedDeletedQMap: Record<string, string> = {};
+        try {
+          const rawSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+          if (rawSettings) {
+            const parsedSettings = JSON.parse(rawSettings);
+            if (parsedSettings?.deleted_question_ids && typeof parsedSettings.deleted_question_ids === 'object') {
+              hydratedDeletedQMap = parsedSettings.deleted_question_ids as Record<string, string>;
+            }
+            const curMonth = currentMonthKey();
+            const resetQuota = parsedSettings?.ai_quota_month !== curMonth;
+            const savedPrompt =
+              typeof parsedSettings?.global_master_prompt === 'string'
+                ? parsedSettings.global_master_prompt.trim()
+                : '';
+            const shouldUpgradePrompt =
+              !savedPrompt ||
+              (parsedSettings?.global_master_prompt_version !== GLOBAL_MASTER_PROMPT_VERSION &&
+                savedPrompt.startsWith(LEGACY_V2_PROMPT_PREFIX));
+
+            const normalized: UserSettings = {
+              ...DEFAULT_SETTINGS,
+              ...parsedSettings,
+              gemini_model: normalizeGeminiModel(parsedSettings?.gemini_model),
+              theory_model: normalizeTheoryModel(parsedSettings?.theory_model),
+              global_master_prompt: shouldUpgradePrompt ? DEFAULT_GLOBAL_MASTER_PROMPT : savedPrompt,
+              global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
+              auto_sync_enabled: parsedSettings?.auto_sync_enabled !== false,
+              study_plan: {
+                ...DEFAULT_SETTINGS.study_plan!,
+                ...(parsedSettings?.study_plan || {}),
+              },
+              ai_quota_month: curMonth,
+              ai_used_this_month: resetQuota ? 0 : Number(parsedSettings?.ai_used_this_month || 0),
+            };
+            settingsRef.current = normalized;
+            setSettings(normalized);
+          }
+        } catch {}
+
+        try {
+          const rawReports = localStorage.getItem(STORAGE_KEYS.REPORTS);
+          if (rawReports) setQuestionReports(JSON.parse(rawReports));
+
+          const rawDevices = localStorage.getItem(STORAGE_KEYS.DEVICES);
+          if (rawDevices) {
+            setDevices(JSON.parse(rawDevices));
+          } else {
+            setDevices([
+              {
+                device_id: devId,
+                device_name: detectDeviceName(),
+                last_seen_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+                is_current: true,
+              },
+            ]);
+          }
+
+          const rawOrders = localStorage.getItem(STORAGE_KEYS.ORDERS);
+          if (rawOrders) setPaymentOrders(JSON.parse(rawOrders));
+
+          const rawSec = localStorage.getItem(STORAGE_KEYS.SEC_LOGS);
+          if (rawSec) setSecurityLogs(JSON.parse(rawSec));
+
+          const rawLb = localStorage.getItem(STORAGE_KEYS.LEADERBOARD);
+          if (rawLb) {
+            const parsedLb = JSON.parse(rawLb);
+            if (Array.isArray(parsedLb) && parsedLb.length > 0) setLeaderboard(parsedLb);
+          }
+
+          const rawKey = localStorage.getItem(STORAGE_KEYS.GEMINI_KEY);
+          if (rawKey) {
+            const cleanKey = rawKey.replace(/[^\x20-\x7E]/g, '').trim();
+            setGeminiApiKeyState(cleanKey);
+            if (cleanKey !== rawKey) {
+              localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, cleanKey);
+            }
+          }
+
+          const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) as 'light' | 'dark' | null;
+          const prefersDark =
+            typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const initialTheme = savedTheme || (prefersDark ? 'dark' : 'light');
+          setTheme(initialTheme);
+          document.documentElement.classList.toggle('dark', initialTheme === 'dark');
+        } catch {}
+
+        // --- B. Heavy keys (async from IndexedDB with safe one-way migration from localStorage) ---
+        const loadAndMigrateHeavy = async <T,>(key: string): Promise<T | null> => {
+          const fromIdb = await idbGet<T>(key);
+          if (fromIdb !== null) {
+            // Only remove redundant legacy copy from localStorage when there are no unsynced pending edits
+            if (initialPendingCount === 0) {
+              try {
+                if (localStorage.getItem(key) !== null) localStorage.removeItem(key);
+              } catch {}
+            }
+            return fromIdb;
+          }
+          let legacyRaw: string | null = null;
+          try {
+            legacyRaw = localStorage.getItem(key);
+          } catch {}
+          if (!legacyRaw) return null;
+          try {
+            const parsed = JSON.parse(legacyRaw) as T;
+            const ok = await idbSet(key, parsed);
+            if (ok) {
+              try {
+                localStorage.removeItem(key);
+              } catch {}
+            }
+            return parsed;
+          } catch {
+            return null;
+          }
+        };
+
+        const [loadedLessons, loadedQuestions, loadedProgress, loadedExams, loadedActivity] =
+          await Promise.all([
+            loadAndMigrateHeavy<Lesson[]>(STORAGE_KEYS.LESSONS),
+            loadAndMigrateHeavy<Question[]>(STORAGE_KEYS.QUESTIONS),
+            loadAndMigrateHeavy<Record<string, UserQuestionProgress>>(STORAGE_KEYS.PROGRESS),
+            loadAndMigrateHeavy<ExamSession[]>(STORAGE_KEYS.EXAMS),
+            loadAndMigrateHeavy<Record<string, number>>(STORAGE_KEYS.ACTIVITY),
+          ]);
+
+        if (cancelled) return;
+
+        if (Array.isArray(loadedLessons) && loadedLessons.length > 0) {
+          const merged = mergeWithSeedLessons(loadedLessons);
+          lessonsRef.current = merged;
+          setLessons(merged);
+        }
+
+        if (Array.isArray(loadedQuestions)) {
           const seedById = new Map(SEED_QUESTIONS.map((sq) => [sq.id, sq]));
           const existingIds = new Set<string>();
-          const refreshed = (parsedQ as Question[])
+          const refreshed = loadedQuestions
             .filter((q) => !hydratedDeletedQMap[q.id])
             .map((q) => {
               existingIds.add(q.id);
@@ -796,143 +945,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const mergedLocalQ = [...missingSeeds, ...refreshed];
           questionsRef.current = mergedLocalQ;
           setQuestions(mergedLocalQ);
+        } else if (Object.keys(hydratedDeletedQMap).length > 0) {
+          const filteredSeeds = SEED_QUESTIONS.filter((sq) => !hydratedDeletedQMap[sq.id]);
+          questionsRef.current = filteredSeeds;
+          setQuestions(filteredSeeds);
         }
-      } else if (Object.keys(hydratedDeletedQMap).length > 0) {
-        const filteredSeeds = SEED_QUESTIONS.filter((sq) => !hydratedDeletedQMap[sq.id]);
-        questionsRef.current = filteredSeeds;
-        setQuestions(filteredSeeds);
-      }
 
-      const rawProgress = localStorage.getItem(STORAGE_KEYS.PROGRESS);
-      if (rawProgress) {
-        const parsedP = JSON.parse(rawProgress);
-        progressRef.current = parsedP;
-        setProgress(parsedP);
-      }
+        if (loadedProgress && typeof loadedProgress === 'object') {
+          progressRef.current = loadedProgress;
+          setProgress(loadedProgress);
+        }
 
-      const rawExams = localStorage.getItem(STORAGE_KEYS.EXAMS);
-      if (rawExams) setExamSessions(JSON.parse(rawExams));
+        if (Array.isArray(loadedExams)) {
+          setExamSessions(loadedExams);
+        }
 
-      const rawSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-      if (rawSettings) {
-        const parsedSettings = JSON.parse(rawSettings);
-        const curMonth = currentMonthKey();
-        const resetQuota = parsedSettings?.ai_quota_month !== curMonth;
-        const savedPrompt =
-          typeof parsedSettings?.global_master_prompt === 'string'
-            ? parsedSettings.global_master_prompt.trim()
-            : '';
-        const shouldUpgradePrompt =
-          !savedPrompt ||
-          (parsedSettings?.global_master_prompt_version !== GLOBAL_MASTER_PROMPT_VERSION &&
-            savedPrompt.startsWith(LEGACY_V2_PROMPT_PREFIX));
-
-        const normalized: UserSettings = {
-          ...DEFAULT_SETTINGS,
-          ...parsedSettings,
-          gemini_model: normalizeGeminiModel(parsedSettings?.gemini_model),
-          theory_model: normalizeTheoryModel(parsedSettings?.theory_model),
-          global_master_prompt: shouldUpgradePrompt ? DEFAULT_GLOBAL_MASTER_PROMPT : savedPrompt,
-          global_master_prompt_version: GLOBAL_MASTER_PROMPT_VERSION,
-          auto_sync_enabled: parsedSettings?.auto_sync_enabled !== false,
-          study_plan: {
-            ...DEFAULT_SETTINGS.study_plan!,
-            ...(parsedSettings?.study_plan || {}),
-          },
-          ai_quota_month: curMonth,
-          ai_used_this_month: resetQuota ? 0 : Number(parsedSettings?.ai_used_this_month || 0),
-        };
-        settingsRef.current = normalized;
-        setSettings(normalized);
-      }
-
-      const rawActivity = localStorage.getItem(STORAGE_KEYS.ACTIVITY);
-      if (rawActivity) {
-        const parsedA = JSON.parse(rawActivity);
-        activityRef.current = parsedA;
-        setStudyActivity(parsedA);
-      }
-
-      const rawReports = localStorage.getItem(STORAGE_KEYS.REPORTS);
-      if (rawReports) setQuestionReports(JSON.parse(rawReports));
-
-      const rawDevices = localStorage.getItem(STORAGE_KEYS.DEVICES);
-      if (rawDevices) {
-        setDevices(JSON.parse(rawDevices));
-      } else {
-        setDevices([
-          {
-            device_id: devId,
-            device_name: detectDeviceName(),
-            last_seen_at: new Date().toISOString(),
-            created_at: new Date().toISOString(),
-            is_current: true,
-          },
-        ]);
-      }
-
-      const rawOrders = localStorage.getItem(STORAGE_KEYS.ORDERS);
-      if (rawOrders) setPaymentOrders(JSON.parse(rawOrders));
-
-      const rawSec = localStorage.getItem(STORAGE_KEYS.SEC_LOGS);
-      if (rawSec) setSecurityLogs(JSON.parse(rawSec));
-
-      const rawLb = localStorage.getItem(STORAGE_KEYS.LEADERBOARD);
-      if (rawLb) {
-        const parsedLb = JSON.parse(rawLb);
-        if (Array.isArray(parsedLb) && parsedLb.length > 0) setLeaderboard(parsedLb);
-      }
-
-      const rawKey = localStorage.getItem(STORAGE_KEYS.GEMINI_KEY);
-      if (rawKey) {
-        const cleanKey = rawKey.replace(/[^\x20-\x7E]/g, '').trim();
-        setGeminiApiKeyState(cleanKey);
-        if (cleanKey !== rawKey) {
-          localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, cleanKey);
+        if (loadedActivity && typeof loadedActivity === 'object') {
+          activityRef.current = loadedActivity;
+          setStudyActivity(loadedActivity);
+        }
+      } catch {
+        // Fall back safely
+      } finally {
+        if (!cancelled) {
+          hydratedRef.current = true;
+          setHydrated(true);
         }
       }
+    };
 
-      const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) as 'light' | 'dark' | null;
-      const prefersDark =
-        typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const initialTheme = savedTheme || (prefersDark ? 'dark' : 'light');
-      setTheme(initialTheme);
-      document.documentElement.classList.toggle('dark', initialTheme === 'dark');
-    } catch {
-      // Fall back safely
-    } finally {
-      hydratedRef.current = true;
-      setHydrated(true);
-    }
+    void hydrate();
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').then((reg) => reg.update().catch(() => {})).catch(() => {});
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Debounced localStorage persistence (prevents main-thread lag on rapid clicks/typing!)
+  // Debounced IndexedDB persistence for heavy data & localStorage for light settings
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
       if (pullInFlightRef.current) return;
-      safeSetLocalStorageItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons), warnStorageQuotaExceeded);
+      void idbSet(STORAGE_KEYS.LESSONS, lessons);
     }, 450);
     return () => clearTimeout(t);
-  }, [lessons, hydrated, warnStorageQuotaExceeded]);
+  }, [lessons, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
       if (pullInFlightRef.current) return;
-      safeSetLocalStorageItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(questions), warnStorageQuotaExceeded);
+      void idbSet(STORAGE_KEYS.QUESTIONS, questions);
     }, 350);
     return () => clearTimeout(t);
-  }, [questions, hydrated, warnStorageQuotaExceeded]);
+  }, [questions, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(progress)); } catch {}
+      void idbSet(STORAGE_KEYS.PROGRESS, progress);
     }, 300);
     return () => clearTimeout(t);
   }, [progress, hydrated]);
@@ -940,7 +1015,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.EXAMS, JSON.stringify(examSessions)); } catch {}
+      void idbSet(STORAGE_KEYS.EXAMS, examSessions);
     }, 350);
     return () => clearTimeout(t);
   }, [examSessions, hydrated]);
@@ -948,15 +1023,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings)); } catch {}
+      safeSetLocalStorageItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings), warnStorageQuotaExceeded);
     }, 250);
     return () => clearTimeout(t);
-  }, [settings, hydrated]);
+  }, [settings, hydrated, warnStorageQuotaExceeded]);
 
   useEffect(() => {
     if (!hydrated) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEYS.ACTIVITY, JSON.stringify(studyActivity)); } catch {}
+      void idbSet(STORAGE_KEYS.ACTIVITY, studyActivity);
     }, 350);
     return () => clearTimeout(t);
   }, [studyActivity, hydrated]);
@@ -1017,12 +1092,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const syncLessonToCloud = useCallback(
     async (updated: Lesson): Promise<{ ok: boolean; error?: string }> => {
-      // Immediately persist lessons locally & queue pending sync before network attempt
-      safeSetLocalStorageItem(
-        STORAGE_KEYS.LESSONS,
-        JSON.stringify(lessonsRef.current),
-        warnStorageQuotaExceeded
-      );
+      // Immediately persist lessons into IndexedDB & queue pending sync before network attempt
+      void idbSet(STORAGE_KEYS.LESSONS, lessonsRef.current);
       pendingLessonSttsRef.current.add(updated.stt);
       persistPendingQueues();
 
@@ -1466,8 +1537,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? buildCoreQuestionsForStudent()
             : switchedAccount
               ? SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }))
-              : (JSON.parse(localStorage.getItem(STORAGE_KEYS.QUESTIONS) || 'null') as Question[] | null) ||
-                SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
+              : questionsRef.current.length > 0
+                ? questionsRef.current
+                : SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
 
           questionsRef.current = seedQuestionsToUpload;
           setQuestions(seedQuestionsToUpload);
@@ -2056,6 +2128,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setSyncError(pushBackError);
           return { ok: false, error: pushBackError };
         }
+        // Persist merged heavy datasets to IndexedDB and safely free any legacy localStorage bloat when queue is clean
+        if (getPendingCount() === 0) {
+          const [okL, okQ, okP] = await Promise.all([
+            idbSet(STORAGE_KEYS.LESSONS, lessonsRef.current),
+            idbSet(STORAGE_KEYS.QUESTIONS, questionsRef.current),
+            idbSet(STORAGE_KEYS.PROGRESS, progressRef.current),
+          ]);
+          try {
+            if (okL) localStorage.removeItem(STORAGE_KEYS.LESSONS);
+            if (okQ) localStorage.removeItem(STORAGE_KEYS.QUESTIONS);
+            if (okP) localStorage.removeItem(STORAGE_KEYS.PROGRESS);
+            purgeSecondaryLocalStorageKeys();
+          } catch {}
+        }
+
         setSyncState('synced');
         setSyncError(null);
         setLastSyncedAt(new Date().toISOString());
@@ -2723,21 +2810,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const remainingPending = getPendingCount();
 
-      // 2. Save a per-UID safety snapshot in localStorage when NOT explicitly wiping for account switch
-      if (activeUid && (!wantWipe || remainingPending > 0)) {
-        // Only write duplicate per-UID backup when plenty of quota headroom remains (< 2.5 MB)
-        if (measureLocalStorageMb() < 2.5) {
-          safeSetLocalStorageItem(
-            `hmu_prep_backup_${activeUid}`,
-            JSON.stringify({
-              savedAt: new Date().toISOString(),
-              lessons: lessonsRef.current,
-              questions: questionsRef.current,
-              progress: progressRef.current,
-              settings: settingsRef.current,
-            })
-          );
-        }
+      // 2. Persist current heavy data safely in IndexedDB (never duplicate multi-MB backup into 5 MB localStorage)
+      if (!wantWipe || remainingPending > 0) {
+        await Promise.all([
+          idbSet(STORAGE_KEYS.LESSONS, lessonsRef.current),
+          idbSet(STORAGE_KEYS.QUESTIONS, questionsRef.current),
+          idbSet(STORAGE_KEYS.PROGRESS, progressRef.current),
+        ]);
       }
 
       const client = getSupabaseClient();
@@ -2780,7 +2859,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ];
         for (const k of keysToClear) localStorage.removeItem(k);
         if (activeUid) localStorage.removeItem(`hmu_prep_backup_${activeUid}`);
+        purgeSecondaryLocalStorageKeys();
       } catch {}
+      await Promise.all([
+        idbRemove(STORAGE_KEYS.LESSONS),
+        idbRemove(STORAGE_KEYS.QUESTIONS),
+        idbRemove(STORAGE_KEYS.PROGRESS),
+        idbRemove(STORAGE_KEYS.EXAMS),
+        idbRemove(STORAGE_KEYS.ACTIVITY),
+      ]);
 
       pendingLessonSttsRef.current.clear();
       pendingQuestionIdsRef.current.clear();
@@ -3183,12 +3270,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       questionsRef.current = nextAll;
       setQuestions(nextAll);
 
-      // Immediately persist questions locally & enqueue pending sync (warn clearly on QuotaExceededError)
-      const localSaved = safeSetLocalStorageItem(
-        STORAGE_KEYS.QUESTIONS,
-        JSON.stringify(nextAll),
-        warnStorageQuotaExceeded
-      );
+      // Immediately persist questions into IndexedDB (3s timeout-safe, never blocks Supabase Write-Through)
+      const localSaved = await idbSet(STORAGE_KEYS.QUESTIONS, nextAll);
+      if (!localSaved) {
+        console.warn('IndexedDB save skipped/failed for questions; proceeding with Supabase Write-Through.');
+      }
       for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
       persistPendingQueues();
 
@@ -3384,11 +3470,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const nextAll = questionsRef.current.filter((q) => !idSet.has(q.id));
       questionsRef.current = nextAll;
       setQuestions(nextAll);
-      safeSetLocalStorageItem(
-        STORAGE_KEYS.QUESTIONS,
-        JSON.stringify(nextAll),
-        warnStorageQuotaExceeded
-      );
+      void idbSet(STORAGE_KEYS.QUESTIONS, nextAll);
 
       // Clean pending upsert queue for deleted IDs
       for (const id of uniqueIds) pendingQuestionIdsRef.current.delete(id);
@@ -3406,9 +3488,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       settingsRef.current = nextSettings;
       setSettings(nextSettings);
-      try {
-        localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(nextSettings));
-      } catch {}
+      safeSetLocalStorageItem(
+        STORAGE_KEYS.SETTINGS,
+        JSON.stringify(nextSettings),
+        warnStorageQuotaExceeded
+      );
 
       for (const id of uniqueIds) pendingDeletedQIdsRef.current.add(id);
       pendingSettingsSyncRef.current = true;
@@ -4046,6 +4130,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const before = measureLocalStorageMb();
     try {
       const secondaryKeys: string[] = [];
+      const legacyHeavyKeys = new Set<string>([
+        STORAGE_KEYS.LESSONS,
+        STORAGE_KEYS.QUESTIONS,
+        STORAGE_KEYS.PROGRESS,
+        STORAGE_KEYS.EXAMS,
+        STORAGE_KEYS.ACTIVITY,
+      ]);
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (!k) continue;
@@ -4053,7 +4144,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           k.startsWith('hmu_prep_backup_') ||
           k === 'hmu_prep_core_catalog_v1' ||
           k === 'hmu_discovered_gemini_models_v1' ||
-          k === STORAGE_KEYS.SEC_LOGS
+          k === STORAGE_KEYS.SEC_LOGS ||
+          legacyHeavyKeys.has(k)
         ) {
           secondaryKeys.push(k);
         }

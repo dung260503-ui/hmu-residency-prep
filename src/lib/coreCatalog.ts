@@ -59,29 +59,22 @@ export function extractCoreMeta(snapshot: CoreCatalogSnapshot | null): CoreCatal
   };
 }
 
+let memoryCoreSnapshot: CoreCatalogSnapshot | null = null;
+
 export function saveLocalCoreSnapshot(snapshot: CoreCatalogSnapshot): void {
+  memoryCoreSnapshot = snapshot;
+  // Never write multi-MB Core Catalog snapshot into 5 MB localStorage; clean up any legacy key.
   try {
     if (typeof window !== 'undefined') {
-      localStorage.setItem(CORE_LOCAL_KEY, JSON.stringify(snapshot));
+      localStorage.removeItem(CORE_LOCAL_KEY);
     }
   } catch {
-    // ignore storage quota errors on very large catalogs
+    // ignore
   }
 }
 
 export function readLocalCoreSnapshot(): CoreCatalogSnapshot | null {
-  try {
-    if (typeof window === 'undefined') return null;
-    const raw = localStorage.getItem(CORE_LOCAL_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CoreCatalogSnapshot;
-    if (!parsed || !Array.isArray(parsed.lessons) || !Array.isArray(parsed.questions)) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
+  return memoryCoreSnapshot;
 }
 
 /**
