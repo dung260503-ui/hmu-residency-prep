@@ -1217,6 +1217,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     const allRejectedHints: string[] = [];
     let savedTotal = 0;
     let blockedDupTotal = 0;
+    let aiShortfallCount = 0;
 
     setAiLoading(mode);
     if (mode !== 'case_1') setGenProgress({ done: 0, total: requestedCount });
@@ -1226,7 +1227,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
       batchAngle: string,
       extraRejectedHints: string[]
     ) => {
-      const blacklist = buildCompressedBlacklist(runningPool, 200);
+      const blacklist = buildCompressedBlacklist(runningPool, 70);
       const requestOnce = async () => {
         const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
         const res = await fetch('/api/ai/generate', {
@@ -1245,7 +1246,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
               theory_markdown: theoryForAi,
             },
             existing_blacklist: blacklist,
-            rejected_hints: extraRejectedHints,
+            rejected_hints: extraRejectedHints.slice(-30),
             ai_feedback_rules: settings.ai_feedback_rules || [],
             model: settings.gemini_model,
             use_grounding: useGrounding,
@@ -1283,6 +1284,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
 
       const matching = validated.questions.filter((q) => q.type === expectedType);
       const candidates = matching.length > 0 ? matching : validated.questions;
+      if (candidates.length < batchCount) {
+        aiShortfallCount += batchCount - candidates.length;
+      }
 
       // Tier 2: Deterministic code deduplication before saving to state/DB
       const { accepted, rejected, rejectedHints } = filterDuplicateCandidates(candidates, runningPool);
@@ -1318,28 +1322,39 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
         }
       }
 
-      // Tier 3: At most 1 controlled refill pass if dedup filtered out questions
-      const missingCount = requestedCount - savedTotal;
-      if (mode !== 'case_1' && missingCount > 0 && blockedDupTotal > 0) {
-        const refillCount = Math.min(missingCount, 15);
-        const refillAngle = `Lượt bù câu còn thiếu (${refillCount} câu): khai thác các khía cạnh CHƯA ĐƯỢC HỎI như chống chỉ định hiếm, bẫy chẩn đoán phân biệt, xử trí biến chứng và đối tượng đặc biệt.`;
-        await new Promise((r) => setTimeout(r, 400));
-        await runSingleBatch(refillCount, refillAngle, allRejectedHints);
+      // Tier 3: Up to 2 controlled refill passes whenever savedTotal < requestedCount
+      // (covers both dedup rejections AND cases where AI returned fewer questions than requested)
+      if (mode !== 'case_1') {
+        for (let pass = 1; pass <= 2; pass++) {
+          const missingCount = requestedCount - savedTotal;
+          if (missingCount <= 0) break;
+          const refillCount = Math.min(missingCount, 15);
+          const angleIdx = (lessonQuestions.length + batchSizes.length + pass) % LESSON_BATCH_ANGLES.length;
+          const refillAngle = `Lượt bù ${pass} (${refillCount} câu): ${LESSON_BATCH_ANGLES[angleIdx]} — bắt buộc trả đủ đúng ${refillCount} câu mới, được phép hỏi lại cùng bệnh/thuốc miễn đổi góc hỏi hoặc tình huống lâm sàng.`;
+          await new Promise((r) => setTimeout(r, 400));
+          await runSingleBatch(refillCount, refillAngle, allRejectedHints);
+        }
       }
 
-      const dupSuffix = blockedDupTotal > 0 ? ` (đã chặn ${blockedDupTotal} câu trùng)` : '';
+      const reasonParts: string[] = [];
+      if (blockedDupTotal > 0) reasonParts.push(`đã chặn ${blockedDupTotal} câu trùng`);
+      if (savedTotal < requestedCount && aiShortfallCount > 0) {
+        reasonParts.push('AI trả về ít hơn yêu cầu');
+      }
+      const dupSuffix = reasonParts.length > 0 ? ` (${reasonParts.join(', ')})` : '';
+      const toastTone = savedTotal < requestedCount ? 'info' : 'success';
       if (mode === 'mcq_5') {
         if (quizFilter === 'TRUE_FALSE_GROUP') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu MCQ mới${dupSuffix}`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu MCQ mới${dupSuffix}`, toastTone);
       } else if (mode === 'tf_1') {
         if (quizFilter === 'MCQ_SINGLE') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu Đúng/Sai mới${dupSuffix}`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu Đúng/Sai mới${dupSuffix}`, toastTone);
       } else {
         setActiveCaseIdx(clinicalCases.length);
         setCaseCreatorOpen(false);
-        showToast(`Đã lưu ${savedTotal}/${requestedCount} Case lâm sàng mới${dupSuffix}`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} Case lâm sàng mới${dupSuffix}`, toastTone);
       }
     } catch (err) {
       const base = err instanceof Error ? err.message : 'Không thể sinh câu hỏi bằng AI.';

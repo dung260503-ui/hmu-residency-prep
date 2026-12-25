@@ -182,33 +182,52 @@ function buildFingerprint(q: Question): QuestionFingerprint {
 }
 
 export const DEDUP_THRESHOLDS = {
-  STEM_SIMILARITY: 0.62,
-  CONCEPT_SIMILARITY: 0.72,
-  ANSWER_OVERLAP: 0.80,
-  ANSWER_WITH_STEM_MIN: 0.40,
-  ANSWER_WITH_OPTIONS_MIN: 0.70,
+  STEM_CONTAINMENT: 0.88,
+  STEM_SIMILARITY: 0.78,
+  CONCEPT_SIMILARITY: 0.88,
+  CONCEPT_WITH_ANSWER_MIN: 0.70,
+  ANSWER_OVERLAP: 0.85,
+  ANSWER_WITH_STEM_MIN: 0.65,
+  ANSWER_WITH_OPTIONS_MIN: 0.85,
 } as const;
 
 export function isDuplicateFingerprint(a: QuestionFingerprint, b: QuestionFingerprint): boolean {
-  // Rule 1: Exact normalized stem match or long substring containment
+  // Rule 1: Exact normalized stem match or very high substring containment (>= 0.88)
   if (a.normStem && b.normStem) {
     if (a.normStem === b.normStem) return true;
     const shorter = a.normStem.length <= b.normStem.length ? a.normStem : b.normStem;
     const longer = a.normStem.length > b.normStem.length ? a.normStem : b.normStem;
-    if (shorter.length >= 28 && longer.includes(shorter) && shorter.length / longer.length >= 0.72) {
+    if (
+      shorter.length >= 28 &&
+      longer.includes(shorter) &&
+      shorter.length / longer.length >= DEDUP_THRESHOLDS.STEM_CONTAINMENT
+    ) {
       return true;
     }
   }
 
-  // Rule 2: Normalized stem bigram Dice / token Jaccard >= 0.62
+  // Rule 2: Normalized stem bigram Dice / token Jaccard >= 0.78
   const stemSim = Math.max(
     diceBigramSimilarity(a.stemTokens, b.stemTokens),
     jaccardSetSimilarity(a.stemTokens, b.stemTokens)
   );
   if (stemSim >= DEDUP_THRESHOLDS.STEM_SIMILARITY) return true;
 
-  // Rule 3: Normalized tested_concept similarity >= 0.72
-  if (a.conceptTokens.length >= 2 && b.conceptTokens.length >= 2) {
+  // Compute answer overlap once for Rules 3 & 4
+  let ansOverlap = 0;
+  if (a.normAnswer && b.normAnswer) {
+    const ansExact = a.normAnswer === b.normAnswer && a.normAnswer.length >= 4;
+    ansOverlap = ansExact
+      ? 1
+      : Math.max(
+          diceBigramSimilarity(a.answerTokens, b.answerTokens),
+          jaccardSetSimilarity(a.answerTokens, b.answerTokens)
+        );
+  }
+
+  // Rule 3: tested_concept >= 0.88 AND target answer overlap >= 0.70
+  // (Allows multiple questions about the same medical concept from different angles!)
+  if (a.conceptTokens.length >= 2 && b.conceptTokens.length >= 2 && ansOverlap >= DEDUP_THRESHOLDS.CONCEPT_WITH_ANSWER_MIN) {
     const conceptSim = Math.max(
       diceBigramSimilarity(a.conceptTokens, b.conceptTokens),
       jaccardSetSimilarity(a.conceptTokens, b.conceptTokens)
@@ -216,20 +235,11 @@ export function isDuplicateFingerprint(a: QuestionFingerprint, b: QuestionFinger
     if (conceptSim >= DEDUP_THRESHOLDS.CONCEPT_SIMILARITY) return true;
   }
 
-  // Rule 4: Same target answer (>= 0.80 overlap or exact) AND (stem >= 0.40 OR options overlap >= 0.70)
-  if (a.normAnswer && b.normAnswer) {
-    const ansExact = a.normAnswer === b.normAnswer && a.normAnswer.length >= 4;
-    const ansOverlap = ansExact
-      ? 1
-      : Math.max(
-          diceBigramSimilarity(a.answerTokens, b.answerTokens),
-          jaccardSetSimilarity(a.answerTokens, b.answerTokens)
-        );
-    if (ansOverlap >= DEDUP_THRESHOLDS.ANSWER_OVERLAP) {
-      if (stemSim >= DEDUP_THRESHOLDS.ANSWER_WITH_STEM_MIN) return true;
-      const optSim = jaccardSetSimilarity(a.optionTokens, b.optionTokens);
-      if (optSim >= DEDUP_THRESHOLDS.ANSWER_WITH_OPTIONS_MIN) return true;
-    }
+  // Rule 4: Same target answer (>= 0.85) AND (stem >= 0.65 OR options overlap >= 0.85)
+  if (ansOverlap >= DEDUP_THRESHOLDS.ANSWER_OVERLAP) {
+    if (stemSim >= DEDUP_THRESHOLDS.ANSWER_WITH_STEM_MIN) return true;
+    const optSim = jaccardSetSimilarity(a.optionTokens, b.optionTokens);
+    if (optSim >= DEDUP_THRESHOLDS.ANSWER_WITH_OPTIONS_MIN) return true;
   }
 
   return false;
@@ -247,14 +257,15 @@ function shortenWords(text: string, maxWords: number): string {
 
 /**
  * Builds a compact 1-line-per-question blacklist (~10-15 words/line) for AI prompts.
- * Includes ALL non-deleted questions of the lesson up to `maxItems` (safe token budget).
+ * Prioritizes the most recent `maxItems` questions (default 80) so AI is not choked by long blacklists.
  */
-export function buildCompressedBlacklist(questions: Question[], maxItems = 180): string[] {
+export function buildCompressedBlacklist(questions: Question[], maxItems = 80): string[] {
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const seen = new Set<string>();
   const lines: string[] = [];
 
-  for (const q of questions) {
+  for (let i = questions.length - 1; i >= 0; i--) {
+    const q = questions[i];
     const coreStem = shortenWords(q.stem, 10);
     const ans = shortenWords(extractCorrectAnswerText(q), 5);
     const concept = q.tested_concept ? shortenWords(q.tested_concept, 8) : '';
@@ -269,7 +280,7 @@ export function buildCompressedBlacklist(questions: Question[], maxItems = 180):
     if (lines.length >= maxItems) break;
   }
 
-  return lines;
+  return lines.reverse();
 }
 
 export interface DedupFilterResult {

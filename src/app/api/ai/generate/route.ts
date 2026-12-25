@@ -400,13 +400,13 @@ export async function POST(req: NextRequest) {
     const existingQuestions: string[] = rawBlacklist
       .map((s: unknown) => String(s || '').trim())
       .filter(Boolean)
-      .slice(0, 220);
+      .slice(-80);
 
     const rejectedHints: string[] = Array.isArray(body.rejected_hints)
       ? body.rejected_hints
           .map((s: unknown) => String(s || '').trim())
           .filter(Boolean)
-          .slice(0, 60)
+          .slice(-30)
       : [];
 
     const batchAngle = String(body.batch_angle || '').trim().slice(0, 400);
@@ -428,22 +428,22 @@ export async function POST(req: NextRequest) {
       : '';
 
     const angleBlock = batchAngle
-      ? `\n\n=== PHÂN VÙNG GÓC HỎI RIÊNG CHO ĐỢT NÀY (BẮT BUỘC) ===\nTập trung khai thác sâu góc kiến thức sau để KHÔNG trùng lặp với các đợt khác:\n- ${batchAngle}\nMỗi câu hỏi PHẢI trả về thêm 2 trường metadata: \`tested_concept\` (4–10 từ tóm tắt đúng ý kiến thức bị hỏi) và \`section_ref\` (tên mục/chủ đề lý thuyết liên quan).`
+      ? `\n\n=== PHÂN VÙNG GÓC HỎI RIÊNG CHO ĐỢT NÀY (BẮT BUỘC) ===\nTập trung khai thác sâu góc kiến thức sau để đa dạng hóa đề:\n- ${batchAngle}\nMỗi câu hỏi PHẢI trả về thêm 2 trường metadata: \`tested_concept\` (4–10 từ tóm tắt đúng ý kiến thức bị hỏi) và \`section_ref\` (tên mục/chủ đề lý thuyết liên quan).`
       : `\n\nMỗi câu hỏi nên trả về thêm 2 trường metadata: \`tested_concept\` (4–10 từ tóm tắt đúng ý kiến thức bị hỏi) và \`section_ref\` (tên mục/chủ đề lý thuyết liên quan).`;
 
     const rejectedBlock =
       rejectedHints.length > 0
-        ? `\n\n=== CÁC Ý VỪA BỊ LOẠI DO TRÙNG (CẤM SINH LẠI HOẶC PARAPHRASE) ===\n${rejectedHints
+        ? `\n\n=== CÁC Ý VỪA BỊ LOẠI DO TRÙNG (TRÁNH VIẾT LẠI NGUYÊN VĂN) ===\n${rejectedHints
             .map((h, i) => `${i + 1}. ${h}`)
             .join('\n')}`
         : '';
 
     const dedupBlock =
       existingQuestions.length > 0
-        ? `${angleBlock}\n\n=== EXISTING_BLACKLIST — CÂU HỎI ĐÃ TỒN TẠI (${existingQuestions.length} câu) ===\n${existingQuestions
+        ? `${angleBlock}\n\n=== EXISTING_BLACKLIST — CÁC CÂU HỎI GẦN ĐÂY (${existingQuestions.length} câu) ===\n${existingQuestions
             .map((q, i) => `${i + 1}. ${q}`)
-            .join('\n')}${rejectedBlock}\n=== CHỈ THỊ CHỐNG TRÙNG LẶP TUYỆT ĐỐI ===\nTUYỆT ĐỐI KHÔNG lặp lại hoặc chỉ đổi tuổi/giới tính/diễn đạt lại (paraphrase) bất kỳ ý hỏi hay đáp án đích nào trong danh sách trên. Mỗi câu mới phải kiểm tra một khái niệm (\`tested_concept\`) hoàn toàn khác biệt!`
-        : `${angleBlock}${rejectedBlock}`;
+            .join('\n')}${rejectedBlock}\n=== CHỈ THỊ CHỐNG TRÙNG & ĐỦ SỐ LƯỢNG (BẮT BUỘC) ===\n- BẮT BUỘC trả về ĐỦ ĐÚNG số lượng \`count\` câu hỏi được yêu cầu trong mảng JSON — không được tự ý bỏ bớt.\n- Không lặp nguyên văn hoặc chỉ thay tuổi/giới tính cho các câu trong danh sách trên.\n- ĐƯỢC PHÉP hỏi lại cùng bệnh, cùng thuốc, cùng cơ quan hoặc cùng chẩn đoán miễn là đổi góc hỏi (chẩn đoán phân biệt, cơ chế, liều/chống chỉ định, biến chứng, xử trí bước tiếp theo) hoặc đổi tình huống lâm sàng khác biệt.`
+        : `${angleBlock}${rejectedBlock}\n\nBẮT BUỘC trả về ĐỦ ĐÚNG số lượng \`count\` câu hỏi được yêu cầu trong mảng JSON.`;
 
     const focusTopic = String(body.focus_topic || '').trim().slice(0, 600);
     const focusBlock = focusTopic
