@@ -3107,7 +3107,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             lesson_clozes: nextSettings.lesson_clozes || {},
             hidden_question_ids: nextSettings.hidden_question_ids || [],
             deleted_question_ids: nextDeletedMap,
-            enable_google_search_grounding: nextSettings.enable_google_search_grounding !== false,
+            enable_google_search_grounding: nextSettings.enable_google_search_grounding === true,
           },
         };
         const { error: setErr } = await client.from('user_settings').upsert(
@@ -3959,7 +3959,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       signUpWithEmail,
       signInWithGoogle,
       unsyncedCount,
-      unsyncedCount,
       signOut,
       forceCloudSync,
       updateLessonPatch,
@@ -4056,6 +4055,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
+      unsyncedCount,
       signOut,
       forceCloudSync,
       updateLessonPatch,
