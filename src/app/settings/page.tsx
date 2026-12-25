@@ -54,8 +54,10 @@ export default function SettingsPage() {
     signInWithEmail,
     signUpWithEmail,
     signInWithGoogle,
+    unsyncedCount,
     signOut,
     forceCloudSync,
+    exportFullBackup,
     geminiApiKey,
     setGeminiApiKey,
     settings,
@@ -93,6 +95,7 @@ export default function SettingsPage() {
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredGeminiModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [customModelDraft, setCustomModelDraft] = useState('');
+  const [signOutModalOpen, setSignOutModalOpen] = useState(false);
 
   const DISCOVERED_MODELS_STORAGE_KEY = 'hmu_discovered_gemini_models_v1';
 
@@ -407,7 +410,7 @@ export default function SettingsPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={signOut}
+                  onClick={() => setSignOutModalOpen(true)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
@@ -415,6 +418,106 @@ export default function SettingsPage() {
                 </button>
               </div>
             </div>
+
+            {signOutModalOpen && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                className="fixed inset-0 z-[90] bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
+                onClick={() => setSignOutModalOpen(false)}
+              >
+                <div
+                  className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 space-y-3.5 shadow-2xl"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Chọn kiểu đăng xuất
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      Hệ thống sẽ cố đẩy thay đổi lên Cloud trước khi thoát.
+                    </p>
+                  </div>
+
+                  {unsyncedCount > 0 && (
+                    <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2 text-xs text-amber-900 dark:text-amber-200">
+                      <p>
+                        <strong>Cảnh báo:</strong> Hiện còn <strong>{unsyncedCount}</strong> mục/câu hỏi chưa đồng bộ lên Cloud. Hãy xuất bản sao lưu JSON trước nếu định đổi tài khoản!
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const json = exportFullBackup();
+                          const blob = new Blob([json], { type: 'application/json' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `hmu-prep-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                          a.click();
+                          URL.revokeObjectURL(url);
+                          showToast('Đã tải xuống file Backup JSON an toàn!', 'success');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F3D82] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Xuất Backup JSON ngay
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setSignOutModalOpen(false);
+                        await signOut({ wipeLocalData: false });
+                      }}
+                      className="w-full text-left rounded-xl border border-[#0F3D82]/30 bg-[#f0f5ff] dark:bg-blue-950/40 px-3.5 py-2.5 cursor-pointer hover:bg-[#e5eeff] dark:hover:bg-blue-950/60"
+                    >
+                      <div className="text-xs font-bold text-[#0F3D82] dark:text-sky-300">
+                        Đăng nhập lại (làm mới phiên · Khuyên dùng)
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                        Giữ nguyên toàn bộ câu hỏi và bài soạn trên máy, không bao giờ mất dữ liệu.
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (
+                          unsyncedCount > 0 &&
+                          !window.confirm(
+                            `Còn ${unsyncedCount} mục chưa lên Cloud. Nếu máy không flush được, dữ liệu sẽ vẫn được giữ lại. Bạn vẫn muốn chuyển tài khoản?`
+                          )
+                        ) {
+                          return;
+                        }
+                        setSignOutModalOpen(false);
+                        await signOut({ wipeLocalData: true });
+                      }}
+                      className="w-full text-left rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/60 dark:bg-rose-950/30 px-3.5 py-2.5 cursor-pointer hover:bg-rose-100/70 dark:hover:bg-rose-950/50"
+                    >
+                      <div className="text-xs font-bold text-[#b91c1c] dark:text-rose-300">
+                        Xóa dữ liệu máy để đổi tài khoản khác
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                        Xóa sạch cache cục bộ sau khi đã đồng bộ xong để đăng nhập Gmail khác.
+                      </div>
+                    </button>
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setSignOutModalOpen(false)}
+                      className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Inline Change Password */}
             <div className="flex flex-wrap items-center gap-2 pt-1">

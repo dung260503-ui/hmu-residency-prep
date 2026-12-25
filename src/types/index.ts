@@ -132,6 +132,8 @@ export interface QuestionBase {
   source_citation?: string;
   difficulty?: QuestionDifficulty;
   is_core?: boolean; // True = Admin Master Core question (Students cannot edit or delete)
+  tested_concept?: string; // Optional 4-10 word concept summary for anti-duplicate filtering
+  section_ref?: string; // Optional theory section heading reference
   created_at?: string;
   updated_at?: string;
 }

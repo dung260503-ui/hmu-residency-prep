@@ -154,6 +154,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     canBottom: false,
   });
   const [inputFocused, setInputFocused] = useState(false);
+  const [bulkSelectActive, setBulkSelectActive] = useState(false);
   const loadedVersionRef = useRef<string | null>(null);
   const coldResumeRedirectingRef = useRef(false);
   const coldResumeScrollRef = useRef<{ path: string; scrollY: number } | null>(null);
@@ -243,9 +244,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const measureScroll = () => {
       rafId = null;
       const docEl = document.documentElement;
-      const maxScroll = docEl.scrollHeight - window.innerHeight;
+      const scrollH = Math.max(docEl.scrollHeight, document.body?.scrollHeight || 0);
+      const maxScroll = scrollH - window.innerHeight;
       const isLong = maxScroll > 340;
-      const y = window.scrollY;
+      const y = window.scrollY || docEl.scrollTop || 0;
       const nextTop = isLong && y > 240;
       const nextBottom = isLong && maxScroll - y > 240;
       setQuickScroll((prev) =>
@@ -290,9 +292,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       ro.observe(document.body);
     }
 
+    const onBulkSelectChange = () => {
+      setBulkSelectActive(document.body?.dataset?.bulkSelect === 'true');
+    };
+    onBulkSelectChange();
+    window.addEventListener('hmu-bulk-select-change', onBulkSelectChange);
+
     return () => {
       clearTimeout(t);
       if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('hmu-bulk-select-change', onBulkSelectChange);
       window.removeEventListener('scroll', scheduleMeasure);
       window.removeEventListener('resize', scheduleMeasure);
       document.removeEventListener('focusin', checkActiveInput);
@@ -1030,6 +1039,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Slim Non-Overlapping Quick-Scroll Capsule (↑ Đầu trang / ↓ Cuối trang)
           Centered away from right-edge MCQ elimination buttons & Exam 90p button; auto-hides when any input is focused */}
       {(quickScroll.canTop || quickScroll.canBottom) &&
+        !bulkSelectActive &&
         !inputFocused &&
         !globalSearchOpen &&
         !labValuesOpen &&
@@ -1038,7 +1048,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div
             aria-label="Cuộn nhanh trang"
             className={cn(
-              'fixed inset-x-0 z-20 flex justify-center pointer-events-none transition-all duration-200',
+              'fixed inset-x-0 z-30 flex justify-center pointer-events-none transition-all duration-200',
               !zenMode && 'lg:pl-64',
               !zenMode && !bottomNavHidden
                 ? 'bottom-[calc(4.1rem+env(safe-area-inset-bottom))] lg:bottom-3.5'
@@ -1177,7 +1187,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="flex justify-end">
               <button
                 type="button"
-                onClick={signOut}
+                onClick={() => void signOut()}
                 className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
               >
                 Đăng xuất

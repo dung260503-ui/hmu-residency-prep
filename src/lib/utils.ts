@@ -549,6 +549,9 @@ export function validateBulkQuestionsJson(
         warnings.push(`${label}: Chưa có lời giải chi tiết (\`explanation\`).`);
       }
 
+      const rawTestedConcept = String(obj.tested_concept || payloadObj.tested_concept || '').trim() || undefined;
+      const rawSectionRef = String(obj.section_ref || payloadObj.section_ref || '').trim() || undefined;
+
       const q: McqQuestion = {
         id,
         lesson_stt,
@@ -557,6 +560,8 @@ export function validateBulkQuestionsJson(
         reference: rawReference,
         source_citation: rawReference,
         difficulty,
+        ...(rawTestedConcept ? { tested_concept: rawTestedConcept } : {}),
+        ...(rawSectionRef ? { section_ref: rawSectionRef } : {}),
         payload: {
           options,
           correct_key: correctKey,
@@ -570,6 +575,9 @@ export function validateBulkQuestionsJson(
         errors.push(`${label} (TRUE_FALSE_GROUP): Cần 4 mệnh đề a, b, c, d trong \`statements\`.`);
         return;
       }
+      const rawTestedConcept = String(obj.tested_concept || payloadObj.tested_concept || '').trim() || undefined;
+      const rawSectionRef = String(obj.section_ref || payloadObj.section_ref || '').trim() || undefined;
+
       const q: TrueFalseQuestion = {
         id,
         lesson_stt,
@@ -578,6 +586,8 @@ export function validateBulkQuestionsJson(
         reference: rawReference,
         source_citation: rawReference,
         difficulty,
+        ...(rawTestedConcept ? { tested_concept: rawTestedConcept } : {}),
+        ...(rawSectionRef ? { section_ref: rawSectionRef } : {}),
         payload: {
           statements,
           summary_explanation: String(

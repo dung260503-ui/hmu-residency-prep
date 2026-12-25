@@ -32,6 +32,9 @@ interface QuestionPracticeCardProps {
   resetVersion?: number;
   onAnswered?: (isCorrect: boolean) => void;
   onDeleted?: (questionId: string) => void;
+  selectMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (questionId: string) => void;
 }
 
 export function QuestionPracticeCard({
@@ -43,6 +46,9 @@ export function QuestionPracticeCard({
   resetVersion = 0,
   onAnswered,
   onDeleted,
+  selectMode = false,
+  selected = false,
+  onToggleSelect,
 }: QuestionPracticeCardProps) {
   const {
     progress,
@@ -144,16 +150,42 @@ export function QuestionPracticeCard({
 
   return (
     <div
+      onClick={
+        selectMode
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleSelect?.(question.id);
+            }
+          : undefined
+      }
+      role={selectMode ? 'checkbox' : undefined}
+      aria-checked={selectMode ? selected : undefined}
       className={cn(
         'rounded-2xl border bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4 shadow-2xs transition-colors',
-        isHiddenEasy
-          ? 'border-dashed border-slate-300 dark:border-slate-700 opacity-85'
-          : 'border-slate-200 dark:border-slate-800'
+        selectMode && 'cursor-pointer select-none',
+        selectMode && selected
+          ? 'border-[#0f3d82] dark:border-sky-500 ring-2 ring-[#0f3d82]/25 dark:ring-sky-500/30 bg-[#f5f8ff] dark:bg-blue-950/25'
+          : isHiddenEasy
+            ? 'border-dashed border-slate-300 dark:border-slate-700 opacity-85'
+            : 'border-slate-200 dark:border-slate-800'
       )}
     >
       {/* Single-Row Minimalist Card Header */}
-      <div className="flex items-center justify-between gap-2 flex-nowrap">
+      <div className={cn('flex items-center justify-between gap-2 flex-nowrap', selectMode && 'pointer-events-none')}>
         <div className="flex items-center gap-2 min-w-0">
+          {selectMode && (
+            <span
+              className={cn(
+                'inline-flex items-center justify-center w-6 h-6 rounded-lg border-2 shrink-0 transition-colors',
+                selected
+                  ? 'bg-[#0f3d82] border-[#0f3d82] text-white'
+                  : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
+              )}
+            >
+              {selected && <CheckCircle2 className="w-4 h-4" />}
+            </span>
+          )}
           <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 shrink-0 tabular-nums">
             Câu {index + 1}
           </span>
@@ -313,6 +345,7 @@ export function QuestionPracticeCard({
       )}
 
       {/* Stem */}
+      <div className={cn('space-y-4', selectMode && 'pointer-events-none')}>
       <p className="text-[15px] sm:text-base font-medium leading-relaxed text-slate-900 dark:text-slate-100">
         {question.stem}
       </p>
@@ -578,6 +611,7 @@ export function QuestionPracticeCard({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

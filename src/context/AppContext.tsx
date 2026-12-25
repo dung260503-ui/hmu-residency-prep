@@ -63,6 +63,7 @@ const STORAGE_KEYS = {
   SEC_LOGS: 'hmu_prep_seclogs_v2',
   LEADERBOARD: 'hmu_prep_leaderboard_v2',
   LAST_UID: 'hmu_prep_last_uid_v2',
+  PENDING_SYNC: 'hmu_prep_pending_sync_v1',
 };
 
 import {
@@ -244,7 +245,8 @@ interface AppContextValue {
   signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
   signUpWithEmail: (email: string, password: string) => Promise<{ error?: string; message?: string }>;
   signInWithGoogle: () => Promise<{ error?: string }>;
-  signOut: () => Promise<void>;
+  unsyncedCount: number;
+  signOut: (options?: { wipeLocalData?: boolean }) => Promise<void>;
   forceCloudSync: () => Promise<void>;
 
   // Lesson actions
@@ -268,6 +270,7 @@ interface AppContextValue {
   // Question & progress actions
   upsertQuestions: (newQuestions: Question[]) => Promise<void>;
   deleteQuestion: (questionId: string) => Promise<void>;
+  deleteQuestionsBatch: (ids: string[]) => Promise<{ deletedCount: number; syncedToCloud: boolean }>;
   recordAnswer: (questionId: string, lessonStt: string, isCorrect: boolean) => Promise<UserQuestionProgress>;
   rateAnkiCard: (questionId: string, rating: AnkiRating) => Promise<UserQuestionProgress | null>;
   toggleBookmark: (questionId: string, lessonStt: string) => Promise<void>;
@@ -490,6 +493,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const pendingSettingsSyncRef = useRef<boolean>(false);
   const pullInFlightRef = useRef<boolean>(false);
   const lastPullMsRef = useRef<number>(0);
+  const [unsyncedCount, setUnsyncedCount] = useState<number>(0);
+
+  const getPendingCount = useCallback((): number => {
+    return (
+      pendingLessonSttsRef.current.size +
+      pendingQuestionIdsRef.current.size +
+      pendingDeletedQIdsRef.current.size +
+      pendingProgressIdsRef.current.size +
+      (pendingSettingsSyncRef.current ? 1 : 0)
+    );
+  }, []);
+
+  const persistPendingQueues = useCallback(() => {
+    const count =
+      pendingLessonSttsRef.current.size +
+      pendingQuestionIdsRef.current.size +
+      pendingDeletedQIdsRef.current.size +
+      pendingProgressIdsRef.current.size +
+      (pendingSettingsSyncRef.current ? 1 : 0);
+    setUnsyncedCount(count);
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.PENDING_SYNC,
+        JSON.stringify({
+          lessons: Array.from(pendingLessonSttsRef.current),
+          questions: Array.from(pendingQuestionIdsRef.current),
+          deletedQuestions: Array.from(pendingDeletedQIdsRef.current),
+          progress: Array.from(pendingProgressIdsRef.current),
+          settings: pendingSettingsSyncRef.current,
+        })
+      );
+    } catch {}
+  }, []);
 
   useEffect(() => { userRef.current = user; }, [user]);
   useEffect(() => { lessonsRef.current = lessons; }, [lessons]);
@@ -588,6 +624,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const devId = getOrCreateDeviceId();
       setCurrentDeviceId(devId);
+
+      try {
+        const rawPending = localStorage.getItem(STORAGE_KEYS.PENDING_SYNC);
+        if (rawPending) {
+          const parsedPending = JSON.parse(rawPending) as {
+            lessons?: string[];
+            questions?: string[];
+            deletedQuestions?: string[];
+            progress?: string[];
+            settings?: boolean;
+          };
+          if (Array.isArray(parsedPending.lessons)) {
+            pendingLessonSttsRef.current = new Set(parsedPending.lessons);
+          }
+          if (Array.isArray(parsedPending.questions)) {
+            pendingQuestionIdsRef.current = new Set(parsedPending.questions);
+          }
+          if (Array.isArray(parsedPending.deletedQuestions)) {
+            pendingDeletedQIdsRef.current = new Set(parsedPending.deletedQuestions);
+          }
+          if (Array.isArray(parsedPending.progress)) {
+            pendingProgressIdsRef.current = new Set(parsedPending.progress);
+          }
+          pendingSettingsSyncRef.current = Boolean(parsedPending.settings);
+          setUnsyncedCount(
+            pendingLessonSttsRef.current.size +
+              pendingQuestionIdsRef.current.size +
+              pendingDeletedQIdsRef.current.size +
+              pendingProgressIdsRef.current.size +
+              (pendingSettingsSyncRef.current ? 1 : 0)
+          );
+        }
+      } catch {}
 
       const rawLessons = localStorage.getItem(STORAGE_KEYS.LESSONS);
       if (rawLessons) {
@@ -841,42 +910,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   };
 
-  const syncLessonToCloud = useCallback(async (updated: Lesson) => {
-    const client = getSupabaseClient();
-    const activeUser = userRef.current;
-    if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
+  const syncLessonToCloud = useCallback(
+    async (updated: Lesson) => {
+      // Immediately persist lessons locally & queue pending sync before network attempt
+      try {
+        localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessonsRef.current));
+      } catch {}
       pendingLessonSttsRef.current.add(updated.stt);
-      return;
-    }
-    setSyncState('syncing');
-    try {
-      let res = await client
-        .from('lessons')
-        .upsert(buildLessonCloudRow(activeUser.id, updated, true), { onConflict: 'user_id,stt' });
+      persistPendingQueues();
 
-      if (res.error && isMissingColumnError(res.error)) {
-        res = await client
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
+        if (activeUser && settingsRef.current.auto_sync_enabled !== false) {
+          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+        }
+        return;
+      }
+      setSyncState('syncing');
+      try {
+        let res = await client
           .from('lessons')
-          .upsert(buildLessonCloudRow(activeUser.id, updated, false), { onConflict: 'user_id,stt' });
-      }
+          .upsert(buildLessonCloudRow(activeUser.id, updated, true), { onConflict: 'user_id,stt' });
 
-      if (res.error) {
-        console.error('Lesson cloud sync error:', res.error);
+        if (res.error && isMissingColumnError(res.error)) {
+          res = await client
+            .from('lessons')
+            .upsert(buildLessonCloudRow(activeUser.id, updated, false), { onConflict: 'user_id,stt' });
+        }
+
+        if (res.error) {
+          console.error('Lesson cloud sync error:', res.error);
+          pendingLessonSttsRef.current.add(updated.stt);
+          persistPendingQueues();
+          setSyncError(formatSupabaseError('upsert:lessons', res.error));
+          setSyncState('error');
+          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+        } else {
+          pendingLessonSttsRef.current.delete(updated.stt);
+          persistPendingQueues();
+          setSyncError(null);
+          setSyncState('synced');
+          setLastSyncedAt(new Date().toISOString());
+        }
+      } catch (err) {
         pendingLessonSttsRef.current.add(updated.stt);
-        setSyncError(formatSupabaseError('upsert:lessons', res.error));
+        persistPendingQueues();
+        setSyncError(formatSupabaseError('upsert:lessons', err));
         setSyncState('error');
-      } else {
-        pendingLessonSttsRef.current.delete(updated.stt);
-        setSyncError(null);
-        setSyncState('synced');
-        setLastSyncedAt(new Date().toISOString());
+        showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
       }
-    } catch (err) {
-      pendingLessonSttsRef.current.add(updated.stt);
-      setSyncError(formatSupabaseError('upsert:lessons', err));
-      setSyncState('error');
-    }
-  }, []);
+    },
+    [persistPendingQueues, showToast]
+  );
 
   // Register device & single-session ID in Supabase (Admin has UNLIMITED devices & NEVER gets kicked!)
   const registerDeviceAndSession = useCallback(async (activeUser: User) => {
@@ -1409,12 +1495,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           }
 
-          // Preserve any unsynced local custom lessons ONLY if same account
+          // Restore per-UID safety backup if user re-logged into the same account
+          let uidBackupLessons: Lesson[] = [];
+          let uidBackupQuestions: Question[] = [];
+          try {
+            const rawUidBackup = localStorage.getItem(`hmu_prep_backup_${activeUser.id}`);
+            if (rawUidBackup) {
+              const parsedB = JSON.parse(rawUidBackup) as { lessons?: Lesson[]; questions?: Question[] };
+              if (Array.isArray(parsedB.lessons)) uidBackupLessons = parsedB.lessons;
+              if (Array.isArray(parsedB.questions)) uidBackupQuestions = parsedB.questions;
+            }
+          } catch {}
+
+          // Preserve ANY locally edited lesson (both custom AND edited SEED_LESSONS) not yet on Cloud
           if (!switchedAccount) {
-            for (const localL of lessonsRef.current) {
-              if (localL.is_custom && !existingSttSet.has(localL.stt)) {
+            const localCandidates = [...lessonsRef.current, ...uidBackupLessons];
+            for (const localL of localCandidates) {
+              if (existingSttSet.has(localL.stt)) continue;
+              const hasLocalEdits =
+                Boolean(localL.is_custom) ||
+                Boolean(localL.theory_markdown?.trim()) ||
+                (Array.isArray(localL.theory_docs) && localL.theory_docs.length > 0) ||
+                Boolean(localL.user_notes?.trim()) ||
+                localL.status !== 'not_started';
+              if (hasLocalEdits) {
                 cloudLessons.push(localL);
                 lessonsToPushBack.push(localL);
+                existingSttSet.add(localL.stt);
               }
             }
           }
@@ -1482,10 +1589,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const q = { ...sq, is_core: true };
               if (!isQuestionTombstoned(q)) byId.set(q.id, q);
             }
-            // 2. Previous local questions ONLY if same account
-            if (!switchedAccount) {
-              for (const lq of questionsRef.current) {
-                if (!isQuestionTombstoned(lq)) byId.set(lq.id, lq);
+            const cloudById = new Map<string, Question>(cloudQs.map((cq) => [cq.id, cq]));
+            const questionsToPushBack: Question[] = [];
+
+            // 2. Union Merge: ALWAYS preserve local & per-UID backup questions unless tombstoned by user delete
+            const localQuestionPool = switchedAccount
+              ? uidBackupQuestions
+              : [...questionsRef.current, ...uidBackupQuestions];
+            for (const lq of localQuestionPool) {
+              if (!lq?.id || isQuestionTombstoned(lq)) continue;
+              const existing = byId.get(lq.id);
+              const exMs = existing?.updated_at ? new Date(existing.updated_at).getTime() : 0;
+              const lqMs = lq.updated_at ? new Date(lq.updated_at).getTime() : 0;
+              if (!existing || lqMs >= exMs) {
+                byId.set(lq.id, lq);
+              }
+              const cloudMatch = cloudById.get(lq.id);
+              const cloudMs = cloudMatch?.updated_at ? new Date(cloudMatch.updated_at).getTime() : 0;
+              if (!SEED_QUESTION_ID_SET.has(lq.id) && (!cloudMatch || lqMs > cloudMs + 1000)) {
+                questionsToPushBack.push(lq);
+                pendingQuestionIdsRef.current.add(lq.id);
               }
             }
             // 3. User's own Cloud questions (newer updated_at wins)
@@ -1512,6 +1635,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             questionsRef.current = finalQuestions;
             setQuestions(finalQuestions);
             resolvedQuestionsForAdminAutoPublish = finalQuestions;
+
+            // Push back any local-only or newer questions to Cloud so nothing is stranded locally
+            if (questionsToPushBack.length > 0) {
+              const uniquePush = Array.from(new Map(questionsToPushBack.map((q) => [q.id, q])).values());
+              persistPendingQueues();
+              Promise.allSettled(
+                Array.from({ length: Math.ceil(uniquePush.length / 100) }, (_, idx) => {
+                  const chunk = uniquePush.slice(idx * 100, (idx + 1) * 100);
+                  return client
+                    .from('questions')
+                    .upsert(
+                      chunk.map((q) => ({
+                        user_id: activeUser.id,
+                        id: q.id,
+                        lesson_stt: q.lesson_stt,
+                        type: q.type,
+                        stem: q.stem,
+                        payload: q.payload,
+                        source_citation: q.reference || q.source_citation || '',
+                        difficulty: q.difficulty || 'medium',
+                        updated_at: q.updated_at || new Date().toISOString(),
+                      })),
+                      { onConflict: 'user_id,id' }
+                    )
+                    .then(({ error }) => {
+                      if (!error) {
+                        for (const q of chunk) pendingQuestionIdsRef.current.delete(q.id);
+                        persistPendingQueues();
+                      }
+                    });
+                })
+              ).catch(() => {});
+            }
           }
 
           if (progressRes.data) {
@@ -1793,9 +1949,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const delQIds = Array.from(pendingDeletedQIdsRef.current);
-    for (const id of delQIds) {
-      const { error } = await client.from('questions').delete().eq('user_id', activeUser.id).eq('id', id);
-      if (!error) pendingDeletedQIdsRef.current.delete(id);
+    for (let i = 0; i < delQIds.length; i += 100) {
+      const chunk = delQIds.slice(i, i + 100);
+      const { error } = await client
+        .from('questions')
+        .delete()
+        .eq('user_id', activeUser.id)
+        .in('id', chunk);
+      if (!error) {
+        for (const id of chunk) pendingDeletedQIdsRef.current.delete(id);
+      }
     }
 
     const progIds = Array.from(pendingProgressIdsRef.current);
@@ -1849,7 +2012,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       if (!error) pendingSettingsSyncRef.current = false;
     }
-  }, [syncLessonToCloud]);
+    persistPendingQueues();
+  }, [syncLessonToCloud, persistPendingQueues]);
 
   // 3. Subscribe to Supabase Auth with resilient iOS/PWA session handling (never signOut on transient network failure)
   useEffect(() => {
@@ -2294,53 +2458,105 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return {};
   }, []);
 
-  const signOut = useCallback(async () => {
-    const client = getSupabaseClient();
-    if (client) await client.auth.signOut();
-    userRef.current = null;
-    setUser(null);
-    setDeviceLimitBlocked(false);
-    setSyncState('local');
+  const signOut = useCallback(
+    async (options?: { wipeLocalData?: boolean }) => {
+      const activeUid = userRef.current?.id || '';
+      const wantWipe = Boolean(options?.wipeLocalData);
 
-    // Clear per-user localStorage cache cleanly so logging into another Gmail starts completely isolated!
-    try {
-      const keysToClear = [
-        STORAGE_KEYS.LESSONS,
-        STORAGE_KEYS.QUESTIONS,
-        STORAGE_KEYS.PROGRESS,
-        STORAGE_KEYS.EXAMS,
-        STORAGE_KEYS.SETTINGS,
-        STORAGE_KEYS.ACTIVITY,
-        STORAGE_KEYS.REPORTS,
-        STORAGE_KEYS.DEVICES,
-        STORAGE_KEYS.ORDERS,
-        STORAGE_KEYS.SEC_LOGS,
-        STORAGE_KEYS.LAST_UID,
-      ];
-      for (const k of keysToClear) localStorage.removeItem(k);
-    } catch {}
+      // 1. Always attempt to flush pending writes to Cloud BEFORE signing out
+      try {
+        await flushPendingSync();
+      } catch {}
 
-    const freshLessons = SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }));
-    const freshQuestions = SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
-    lessonsRef.current = freshLessons;
-    questionsRef.current = freshQuestions;
-    progressRef.current = {};
-    activityRef.current = {};
-    reportsRef.current = [];
-    settingsRef.current = DEFAULT_SETTINGS;
-    setLessons(freshLessons);
-    setQuestions(freshQuestions);
-    setProgress({});
-    setExamSessions([]);
-    setStudyActivity({});
-    setQuestionReports([]);
-    setDevices([]);
-    setPaymentOrders([]);
-    setSecurityLogs([]);
-    setSettings(DEFAULT_SETTINGS);
+      const remainingPending = getPendingCount();
 
-    showToast('Đã đăng xuất an toàn và làm sạch bộ nhớ tạm tài khoản cũ.', 'info');
-  }, [showToast]);
+      // 2. Save a per-UID safety snapshot in localStorage when NOT explicitly wiping for account switch
+      if (activeUid && (!wantWipe || remainingPending > 0)) {
+        try {
+          localStorage.setItem(
+            `hmu_prep_backup_${activeUid}`,
+            JSON.stringify({
+              savedAt: new Date().toISOString(),
+              lessons: lessonsRef.current,
+              questions: questionsRef.current,
+              progress: progressRef.current,
+              settings: settingsRef.current,
+            })
+          );
+        } catch {}
+      }
+
+      const client = getSupabaseClient();
+      if (client) {
+        try {
+          await client.auth.signOut();
+        } catch {}
+      }
+      userRef.current = null;
+      setUser(null);
+      setDeviceLimitBlocked(false);
+      setSyncState('local');
+
+      // 3. Safety Lock: NEVER delete core localStorage if only re-logging/refreshing session OR if unsynced changes remain!
+      if (!wantWipe || remainingPending > 0) {
+        showToast(
+          remainingPending > 0
+            ? `Đã đăng xuất an toàn và GIỮ NGUYÊN ${remainingPending} thay đổi chưa đồng bộ trên máy.`
+            : 'Đã đăng xuất (giữ nguyên dữ liệu trên máy để đăng nhập lại không mất bài).',
+          'info'
+        );
+        return;
+      }
+
+      // 4. Explicit account switch wipe (only after user confirmed warning modal)
+      try {
+        const keysToClear = [
+          STORAGE_KEYS.LESSONS,
+          STORAGE_KEYS.QUESTIONS,
+          STORAGE_KEYS.PROGRESS,
+          STORAGE_KEYS.EXAMS,
+          STORAGE_KEYS.SETTINGS,
+          STORAGE_KEYS.ACTIVITY,
+          STORAGE_KEYS.REPORTS,
+          STORAGE_KEYS.DEVICES,
+          STORAGE_KEYS.ORDERS,
+          STORAGE_KEYS.SEC_LOGS,
+          STORAGE_KEYS.LAST_UID,
+          STORAGE_KEYS.PENDING_SYNC,
+        ];
+        for (const k of keysToClear) localStorage.removeItem(k);
+        if (activeUid) localStorage.removeItem(`hmu_prep_backup_${activeUid}`);
+      } catch {}
+
+      pendingLessonSttsRef.current.clear();
+      pendingQuestionIdsRef.current.clear();
+      pendingDeletedQIdsRef.current.clear();
+      pendingProgressIdsRef.current.clear();
+      pendingSettingsSyncRef.current = false;
+      setUnsyncedCount(0);
+
+      const freshLessons = SEED_LESSONS.map((s) => ({ ...normalizeLesson(s, s, s), is_core: true }));
+      const freshQuestions = SEED_QUESTIONS.map((q) => ({ ...q, is_core: true }));
+      lessonsRef.current = freshLessons;
+      questionsRef.current = freshQuestions;
+      progressRef.current = {};
+      activityRef.current = {};
+      reportsRef.current = [];
+      settingsRef.current = DEFAULT_SETTINGS;
+      setLessons(freshLessons);
+      setQuestions(freshQuestions);
+      setProgress({});
+      setExamSessions([]);
+      setStudyActivity({});
+      setQuestionReports([]);
+      setDevices([]);
+      setPaymentOrders([]);
+      setSecurityLogs([]);
+      setSettings(DEFAULT_SETTINGS);
+      showToast('Đã đăng xuất và xóa dữ liệu máy để chuyển tài khoản.', 'info');
+    },
+    [flushPendingSync, getPendingCount, showToast]
+  );
 
   const forceCloudSync = useCallback(async () => {
     if (!userRef.current) return;
@@ -2640,9 +2856,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           blockedCount += 1;
           continue;
         }
+        const safeId = q.id && q.id.trim() ? q.id.trim() : generateId('q');
         sanitized.push({
           ...q,
+          id: safeId,
           is_core: adminNow ? true : false,
+          created_at: q.created_at || new Date().toISOString(),
           updated_at: new Date().toISOString(),
         });
       }
@@ -2663,36 +2882,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       questionsRef.current = nextAll;
       setQuestions(nextAll);
 
+      // Immediately persist questions locally & enqueue pending sync
+      try {
+        localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(nextAll));
+      } catch {}
+      for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
+      persistPendingQueues();
+
       const client = getSupabaseClient();
       const activeUser = userRef.current;
       if (client && activeUser && settingsRef.current.auto_sync_enabled !== false && sanitized.length > 0) {
         setSyncState('syncing');
-        const { error } = await client.from('questions').upsert(
-          sanitized.map((q) => ({
-            user_id: activeUser.id,
-            id: q.id,
-            lesson_stt: q.lesson_stt,
-            type: q.type,
-            stem: q.stem,
-            payload: q.payload,
-            source_citation: q.reference || q.source_citation || '',
-            difficulty: q.difficulty || 'medium',
-            updated_at: new Date().toISOString(),
-          })),
-          { onConflict: 'user_id,id' }
-        );
-        if (error) {
-          for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
-          setSyncError(formatSupabaseError('upsert:questions', error));
+        try {
+          const { error } = await client.from('questions').upsert(
+            sanitized.map((q) => ({
+              user_id: activeUser.id,
+              id: q.id,
+              lesson_stt: q.lesson_stt,
+              type: q.type,
+              stem: q.stem,
+              payload: q.payload,
+              source_citation: q.reference || q.source_citation || '',
+              difficulty: q.difficulty || 'medium',
+              updated_at: q.updated_at || new Date().toISOString(),
+            })),
+            { onConflict: 'user_id,id' }
+          );
+          if (error) {
+            setSyncError(formatSupabaseError('upsert:questions', error));
+            setSyncState('error');
+            showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+          } else {
+            for (const q of sanitized) pendingQuestionIdsRef.current.delete(q.id);
+            persistPendingQueues();
+            setSyncError(null);
+            setSyncState('synced');
+            setLastSyncedAt(new Date().toISOString());
+          }
+        } catch (err) {
+          setSyncError(formatSupabaseError('upsert:questions', err));
           setSyncState('error');
-        } else {
-          for (const q of sanitized) pendingQuestionIdsRef.current.delete(q.id);
-          setSyncError(null);
-          setSyncState('synced');
-          setLastSyncedAt(new Date().toISOString());
+          showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
         }
-      } else if (sanitized.length > 0) {
-        for (const q of sanitized) pendingQuestionIdsRef.current.add(q.id);
+      } else if (sanitized.length > 0 && activeUser) {
+        showToast('Đã lưu trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
       }
     },
     [showToast]
@@ -2787,6 +3020,132 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     },
     []
+  );
+
+  // Atomic bulk delete: 1 React state update + 1 tombstone merge + chunked Supabase .in() delete + 1 settings upsert
+  const deleteQuestionsBatch = useCallback(
+    async (ids: string[]): Promise<{ deletedCount: number; syncedToCloud: boolean }> => {
+      const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
+      if (uniqueIds.length === 0) return { deletedCount: 0, syncedToCloud: true };
+
+      const idSet = new Set(uniqueIds);
+      const deletedAt = new Date().toISOString();
+
+      // 1. Single React state & localStorage update for questions
+      const nextAll = questionsRef.current.filter((q) => !idSet.has(q.id));
+      questionsRef.current = nextAll;
+      setQuestions(nextAll);
+      try {
+        localStorage.setItem(STORAGE_KEYS.QUESTIONS, JSON.stringify(nextAll));
+      } catch {}
+
+      // Clean pending upsert queue for deleted IDs
+      for (const id of uniqueIds) pendingQuestionIdsRef.current.delete(id);
+
+      // 2. Single atomic tombstone merge into deleted_question_ids
+      const nextDeletedMap: Record<string, string> = {
+        ...(settingsRef.current.deleted_question_ids || {}),
+      };
+      for (const id of uniqueIds) {
+        nextDeletedMap[id] = deletedAt;
+      }
+      const nextSettings: UserSettings = {
+        ...settingsRef.current,
+        deleted_question_ids: nextDeletedMap,
+      };
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      try {
+        localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(nextSettings));
+      } catch {}
+
+      for (const id of uniqueIds) pendingDeletedQIdsRef.current.add(id);
+      pendingSettingsSyncRef.current = true;
+      persistPendingQueues();
+
+      // 3. Push to Supabase in chunks of 100 + 1 single user_settings upsert
+      const client = getSupabaseClient();
+      const activeUser = userRef.current;
+      if (!client || !activeUser || settingsRef.current.auto_sync_enabled === false) {
+        if (activeUser) {
+          showToast('Đã xóa trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+        }
+        return { deletedCount: uniqueIds.length, syncedToCloud: false };
+      }
+
+      setSyncState('syncing');
+      let anyError: string | null = null;
+      try {
+        for (let i = 0; i < uniqueIds.length; i += 100) {
+          const chunk = uniqueIds.slice(i, i + 100);
+          const { error: delErr } = await client
+            .from('questions')
+            .delete()
+            .eq('user_id', activeUser.id)
+            .in('id', chunk);
+          if (delErr) {
+            anyError = formatSupabaseError('delete:questions', delErr);
+          } else {
+            for (const id of chunk) pendingDeletedQIdsRef.current.delete(id);
+          }
+        }
+
+        const isOwnerNow = isOwnerEmail(activeUser.email);
+        const studyPlanWithProfile = {
+          ...(nextSettings.study_plan || DEFAULT_SETTINGS.study_plan),
+          _ui_profile: {
+            display_name: nextSettings.display_name || '',
+            school_cohort: nextSettings.school_cohort || '',
+            avatar_url: nextSettings.avatar_url || '',
+            bg_preset: nextSettings.bg_preset || 'hmu-clean',
+            bg_image_url: nextSettings.bg_image_url || '',
+            bg_opacity: nextSettings.bg_opacity ?? 88,
+            ai_feedback_rules: nextSettings.ai_feedback_rules || [],
+            legal_consent_at: nextSettings.legal_consent_at || '',
+            ...(isOwnerNow && nextSettings.vietqr_config ? { vietqr_config: nextSettings.vietqr_config } : {}),
+            lesson_highlights: nextSettings.lesson_highlights || {},
+            lesson_clozes: nextSettings.lesson_clozes || {},
+            hidden_question_ids: nextSettings.hidden_question_ids || [],
+            deleted_question_ids: nextDeletedMap,
+            enable_google_search_grounding: nextSettings.enable_google_search_grounding !== false,
+          },
+        };
+        const { error: setErr } = await client.from('user_settings').upsert(
+          {
+            user_id: activeUser.id,
+            exam_date: nextSettings.exam_date,
+            daily_goal: nextSettings.daily_goal,
+            gemini_model: nextSettings.gemini_model,
+            global_master_prompt: nextSettings.global_master_prompt || '',
+            auto_sync_enabled: true,
+            study_plan: studyPlanWithProfile,
+            updated_at: deletedAt,
+          },
+          { onConflict: 'user_id' }
+        );
+        if (setErr) {
+          anyError = anyError || formatSupabaseError('upsert:user_settings', setErr);
+        } else {
+          pendingSettingsSyncRef.current = false;
+        }
+      } catch (err) {
+        anyError = formatSupabaseError('delete:questions', err);
+      }
+
+      persistPendingQueues();
+      if (anyError) {
+        setSyncError(anyError);
+        setSyncState('error');
+        showToast('Đã xóa trên máy, chưa lên Cloud — sẽ tự đồng bộ lại.', 'info');
+        return { deletedCount: uniqueIds.length, syncedToCloud: false };
+      }
+
+      setSyncError(null);
+      setSyncState('synced');
+      setLastSyncedAt(new Date().toISOString());
+      return { deletedCount: uniqueIds.length, syncedToCloud: true };
+    },
+    [persistPendingQueues, showToast]
   );
 
   const syncProgressToCloud = useCallback(async (item: UserQuestionProgress) => {
@@ -3599,6 +3958,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
+      unsyncedCount,
+      unsyncedCount,
       signOut,
       forceCloudSync,
       updateLessonPatch,
@@ -3614,6 +3975,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       deleteCustomLesson,
       upsertQuestions,
       deleteQuestion,
+      deleteQuestionsBatch,
       recordAnswer,
       rateAnkiCard,
       toggleBookmark,
@@ -3709,6 +4071,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       deleteCustomLesson,
       upsertQuestions,
       deleteQuestion,
+      deleteQuestionsBatch,
       recordAnswer,
       rateAnkiCard,
       toggleBookmark,

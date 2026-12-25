@@ -96,6 +96,8 @@ const MCQ_ITEM_SCHEMA = {
     type: { type: 'STRING', enum: ['MCQ_SINGLE'] },
     difficulty: { type: 'STRING', enum: ['easy', 'medium', 'hard'] },
     reference: { type: 'STRING' },
+    tested_concept: { type: 'STRING' },
+    section_ref: { type: 'STRING' },
     stem: { type: 'STRING' },
     payload: {
       type: 'OBJECT',
@@ -128,6 +130,8 @@ const TF_ITEM_SCHEMA = {
     type: { type: 'STRING', enum: ['TRUE_FALSE_GROUP'] },
     difficulty: { type: 'STRING', enum: ['easy', 'medium', 'hard'] },
     reference: { type: 'STRING' },
+    tested_concept: { type: 'STRING' },
+    section_ref: { type: 'STRING' },
     stem: { type: 'STRING' },
     payload: {
       type: 'OBJECT',
@@ -388,12 +392,24 @@ export async function POST(req: NextRequest) {
       title: string;
       theory_markdown?: string;
     };
-    const existingQuestions: string[] = Array.isArray(body.existing_questions)
-      ? body.existing_questions
+    const rawBlacklist = Array.isArray(body.existing_blacklist)
+      ? body.existing_blacklist
+      : Array.isArray(body.existing_questions)
+        ? body.existing_questions
+        : [];
+    const existingQuestions: string[] = rawBlacklist
+      .map((s: unknown) => String(s || '').trim())
+      .filter(Boolean)
+      .slice(0, 220);
+
+    const rejectedHints: string[] = Array.isArray(body.rejected_hints)
+      ? body.rejected_hints
           .map((s: unknown) => String(s || '').trim())
           .filter(Boolean)
-          .slice(0, 150)
+          .slice(0, 60)
       : [];
+
+    const batchAngle = String(body.batch_angle || '').trim().slice(0, 400);
 
     if (!lesson?.title) {
       return NextResponse.json({ error: 'Thiếu thông tin bài học.' }, { status: 400 });
@@ -411,12 +427,23 @@ export async function POST(req: NextRequest) {
       ? `\n\n=== NỘI DUNG LÝ THUYẾT HIỆN CÓ CỦA BÀI HỌC (TAB LÝ THUYẾT ĐANG CHỌN) ===\n${lesson.theory_markdown.trim().slice(0, 14000)}\n=== HẾT LÝ THUYẾT ===\nBẮT BUỘC KHỚP LÝ THUYẾT: câu hỏi phải bám sát nội dung trên; mọi ngưỡng số liệu, tiêu chuẩn chẩn đoán, phân độ, liều thuốc và phác đồ phải THỐNG NHẤT với bài này, không tự đưa ngưỡng/phác đồ mâu thuẫn.`
       : '';
 
+    const angleBlock = batchAngle
+      ? `\n\n=== PHÂN VÙNG GÓC HỎI RIÊNG CHO ĐỢT NÀY (BẮT BUỘC) ===\nTập trung khai thác sâu góc kiến thức sau để KHÔNG trùng lặp với các đợt khác:\n- ${batchAngle}\nMỗi câu hỏi PHẢI trả về thêm 2 trường metadata: \`tested_concept\` (4–10 từ tóm tắt đúng ý kiến thức bị hỏi) và \`section_ref\` (tên mục/chủ đề lý thuyết liên quan).`
+      : `\n\nMỗi câu hỏi nên trả về thêm 2 trường metadata: \`tested_concept\` (4–10 từ tóm tắt đúng ý kiến thức bị hỏi) và \`section_ref\` (tên mục/chủ đề lý thuyết liên quan).`;
+
+    const rejectedBlock =
+      rejectedHints.length > 0
+        ? `\n\n=== CÁC Ý VỪA BỊ LOẠI DO TRÙNG (CẤM SINH LẠI HOẶC PARAPHRASE) ===\n${rejectedHints
+            .map((h, i) => `${i + 1}. ${h}`)
+            .join('\n')}`
+        : '';
+
     const dedupBlock =
       existingQuestions.length > 0
-        ? `\n\n=== DANH SÁCH CÂU HỎI ĐÃ TỒN TẠI TRONG BÀI HỌC NÀY (${existingQuestions.length} câu) ===\n${existingQuestions
+        ? `${angleBlock}\n\n=== EXISTING_BLACKLIST — CÂU HỎI ĐÃ TỒN TẠI (${existingQuestions.length} câu) ===\n${existingQuestions
             .map((q, i) => `${i + 1}. ${q}`)
-            .join('\n')}\n=== CHỈ THỊ CHỐNG TRÙNG LẶP BẮT BUỘC ===\nTuyệt đối không lặp lại các tình huống, ý hỏi hoặc khía cạnh đã xuất hiện trong danh sách existing_questions trên. Hãy khai thác các khía cạnh khác của bài học (chẩn đoán phân biệt, bẫy chống chỉ định, biến chứng, cơ chế bệnh sinh, diễn giải cận lâm sàng, xử trí tình huống đặc biệt).`
-        : '';
+            .join('\n')}${rejectedBlock}\n=== CHỈ THỊ CHỐNG TRÙNG LẶP TUYỆT ĐỐI ===\nTUYỆT ĐỐI KHÔNG lặp lại hoặc chỉ đổi tuổi/giới tính/diễn đạt lại (paraphrase) bất kỳ ý hỏi hay đáp án đích nào trong danh sách trên. Mỗi câu mới phải kiểm tra một khái niệm (\`tested_concept\`) hoàn toàn khác biệt!`
+        : `${angleBlock}${rejectedBlock}`;
 
     const focusTopic = String(body.focus_topic || '').trim().slice(0, 600);
     const focusBlock = focusTopic

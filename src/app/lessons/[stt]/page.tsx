@@ -47,6 +47,12 @@ import { cn, generateId, seededShuffle, validateBulkQuestionsJson } from '@/lib/
 import { buildSafeApiHeaders } from '@/lib/clinicalFetch';
 import { uploadMedicalImage } from '@/lib/supabase';
 import {
+  LESSON_BATCH_ANGLES,
+  buildCompressedBlacklist,
+  filterDuplicateCandidates,
+  findDuplicateQuestionIds,
+} from '@/lib/questionDedup';
+import {
   getMainTabTitle,
   getVisibleUserTabs,
   isMainTabDeleted,
@@ -148,6 +154,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     toggleLessonChecklist,
     deleteCustomLesson,
     upsertQuestions,
+    deleteQuestionsBatch,
     updateSettings,
     openAiTutor,
     showToast,
@@ -256,6 +263,11 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
   // AI generation state (Tab 2/3 questions & cases)
   const [aiLoading, setAiLoading] = useState<AiActionMode | null>(null);
   const [genProgress, setGenProgress] = useState<{ done: number; total: number } | null>(null);
+  // Bulk Select & Delete state for Tab 2
+  const [bulkSelectMode, setBulkSelectMode] = useState(false);
+  const [selectedQIds, setSelectedQIds] = useState<Set<string>>(() => new Set());
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   // Per-lesson reading position memory (remembers exact scrollY, tab, doc tab, and case across visits)
   const LESSON_READING_POS_KEY = 'hmu_lesson_reading_pos_v1';
@@ -682,6 +694,49 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     [displayedMarkdown]
   );
 
+  useEffect(() => {
+    if (!lesson) return;
+    if (pageCount === 0) {
+      if (activeDocTabId !== '') setActiveDocTabId('');
+      return;
+    }
+    if (activeDocTabId === '' || (activeDocTabId === 'main' && mainHidden)) {
+      setActiveDocTabId(visibleDocs.length > 0 ? visibleDocs[0].id : 'main');
+    } else if (activeDocTabId !== 'main' && !visibleDocs.some((d) => d.id === activeDocTabId)) {
+      setActiveDocTabId(!mainHidden ? 'main' : visibleDocs[0]?.id || '');
+    }
+  }, [lesson, pageCount, activeDocTabId, mainHidden, visibleDocs]);
+
+  useEffect(() => {
+    if (activeTab !== 'quiz' && bulkSelectMode) {
+      setBulkSelectMode(false);
+      setSelectedQIds(new Set());
+      setBulkConfirmOpen(false);
+    }
+  }, [activeTab, bulkSelectMode]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (bulkSelectMode && activeTab === 'quiz') {
+      document.body.dataset.bulkSelect = 'true';
+    } else {
+      delete document.body.dataset.bulkSelect;
+    }
+    window.dispatchEvent(new Event('hmu-bulk-select-change'));
+    return () => {
+      delete document.body.dataset.bulkSelect;
+      window.dispatchEvent(new Event('hmu-bulk-select-change'));
+    };
+  }, [bulkSelectMode, activeTab]);
+
+  // Currently displayed questions in Tab 2 (respects active filter/subset/hidden toggle)
+  const displayedTab2Questions = useMemo(() => {
+    if (shuffleActive || practiceSubset === 'wrong') return focusedQuizQuestions;
+    if (quizFilter === 'MCQ_SINGLE') return visibleMcqQuestions;
+    if (quizFilter === 'TRUE_FALSE_GROUP') return visibleTfQuestions;
+    return [...visibleMcqQuestions, ...visibleTfQuestions];
+  }, [shuffleActive, practiceSubset, focusedQuizQuestions, quizFilter, visibleMcqQuestions, visibleTfQuestions]);
+
   if (!lesson) {
     return (
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
@@ -974,19 +1029,6 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     showToast('Đã lưu bài giảng Markdown nguyên bản 100%!', 'success');
   };
 
-  useEffect(() => {
-    if (!lesson) return;
-    if (pageCount === 0) {
-      if (activeDocTabId !== '') setActiveDocTabId('');
-      return;
-    }
-    if (activeDocTabId === '' || (activeDocTabId === 'main' && mainHidden)) {
-      setActiveDocTabId(visibleDocs.length > 0 ? visibleDocs[0].id : 'main');
-    } else if (activeDocTabId !== 'main' && !visibleDocs.some((d) => d.id === activeDocTabId)) {
-      setActiveDocTabId(!mainHidden ? 'main' : visibleDocs[0]?.id || '');
-    }
-  }, [lesson, pageCount, activeDocTabId, mainHidden, visibleDocs]);
-
   const handleAddDocTab = async () => {
     const title = newDocTabTitle.trim() || `Trang ${pageCount + 1}`;
     if (renamingDocId === 'main') {
@@ -1076,6 +1118,52 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
     }
   };
 
+  const toggleSelectQuestion = (questionId: string) => {
+    setSelectedQIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(questionId)) next.delete(questionId);
+      else next.add(questionId);
+      return next;
+    });
+  };
+
+  const handleSelectAllDisplayed = () => {
+    setSelectedQIds(new Set(displayedTab2Questions.map((q) => q.id)));
+  };
+
+  const handleSelectDuplicateQuestions = () => {
+    const dupIds = findDuplicateQuestionIds(displayedTab2Questions, progress);
+    if (dupIds.length === 0) {
+      showToast('Không phát hiện câu trùng lặp nào trong danh sách hiện tại.', 'info');
+      return;
+    }
+    setSelectedQIds(new Set(dupIds));
+    showToast(
+      `Đã tích sẵn ${dupIds.length} bản trùng (giữ lại bản gốc). Hãy rà lại rồi bấm Xóa!`,
+      'info'
+    );
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    const ids = Array.from(selectedQIds);
+    if (ids.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      const res = await deleteQuestionsBatch(ids);
+      setSessionWrongIds((prev) => prev.filter((id) => !selectedQIds.has(id)));
+      setSelectedQIds(new Set());
+      setBulkConfirmOpen(false);
+      setBulkSelectMode(false);
+      if (res.syncedToCloud) {
+        showToast(`Đã xóa ${res.deletedCount} câu hỏi`, 'success');
+      } else {
+        showToast(`Đã xóa ${res.deletedCount} câu hỏi trên máy (sẽ tự đồng bộ Cloud sau).`, 'info');
+      }
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const handleQuestionDeleted = (deletedId: string) => {
     setSessionWrongIds((prev) => prev.filter((id) => id !== deletedId));
     setActiveCaseIdx((idx) => Math.max(0, Math.min(idx, Math.max(0, clinicalCases.length - 2))));
@@ -1092,7 +1180,7 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
           ? Math.max(1, Math.min(50, Math.floor(tfAddCount) || 1))
           : Math.max(1, Math.min(5, Math.floor(caseAddCount) || 1));
 
-    // Auto-split into batches of ~10-15 questions to avoid timeouts / truncated JSON.
+    // Tier 1: Split into sequential batches of ~10-15 questions, each assigned a distinct medical exam angle
     const batchSizes: number[] = [];
     if (mode === 'case_1') {
       batchSizes.push(requestedCount);
@@ -1108,98 +1196,150 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
 
     const expectedType =
       mode === 'mcq_5' ? 'MCQ_SINGLE' : mode === 'tf_1' ? 'TRUE_FALSE_GROUP' : 'CLINICAL_CASE';
-    // Use the currently selected theory tab; fallback to the first non-empty tab; empty string is also allowed.
+
+    // Use currently selected theory tab; fallback to first non-empty tab; empty string is also allowed.
     const firstNonEmptyTab =
       (!mainHidden && (lesson.theory_markdown || '').trim()) ||
       visibleDocs.find((d) => (d.content || '').trim().length > 0)?.content?.trim() ||
       '';
     const theoryForAi = (activeDocContent || '').trim() || firstNonEmptyTab;
-    const useGrounding = settings.enable_google_search_grounding !== false;
+    const useGrounding = settings.enable_google_search_grounding === true;
 
-    const sessionSummaries: string[] = [];
+    // Extract markdown section headings from theory (if any) to pair with distinct angles per batch
+    const theoryHeadings = theoryForAi
+      .split('\n')
+      .filter((line) => /^#{1,3}\s+/.test(line.trim()))
+      .map((line) => line.replace(/^#{1,3}\s+/, '').trim())
+      .filter(Boolean);
+
+    // Running pool of ALL existing + newly accepted questions in this lesson for Tier 1 blacklist & Tier 2 code filter
+    const runningPool = [...lessonQuestions];
+    const allRejectedHints: string[] = [];
     let savedTotal = 0;
+    let blockedDupTotal = 0;
+
     setAiLoading(mode);
     if (mode !== 'case_1') setGenProgress({ done: 0, total: requestedCount });
-    try {
-      for (const batchCount of batchSizes) {
-        const requestOnce = async () => {
-          const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
-          const res = await fetch('/api/ai/generate', {
-            method: 'POST',
-            headers: safeHeaders,
-            body: JSON.stringify({
-              mode,
-              count: batchCount,
-              focus_topic: questionFocusTopic.trim(),
-              lesson: {
-                stt: lesson.stt,
-                lesson_code: lesson.lesson_code,
-                block_code: lesson.block_code,
-                title: lesson.title,
-                theory_markdown: theoryForAi,
-              },
-              existing_questions: [...existingQuestionSummaries, ...sessionSummaries],
-              ai_feedback_rules: settings.ai_feedback_rules || [],
-              model: settings.gemini_model,
-              use_grounding: useGrounding,
-            }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            const err = new Error(data.error || `Gemini API báo lỗi (HTTP ${res.status})`) as Error & { status?: number };
-            err.status = res.status;
-            throw err;
-          }
-          const validated = validateBulkQuestionsJson(data.raw_json || '', lesson.stt);
-          if (!validated.valid) {
-            throw new Error(validated.errors[0] || 'Dữ liệu AI sinh ra chưa đúng cấu trúc chuẩn.');
-          }
-          return validated;
-        };
 
-        let validated;
-        try {
-          validated = await requestOnce();
-        } catch (firstErr) {
-          const status = (firstErr as { status?: number })?.status;
-          const msg = firstErr instanceof Error ? firstErr.message : '';
-          const isFatal =
-            status === 400 ||
-            status === 401 ||
-            status === 403 ||
-            status === 429 ||
-            /API_KEY|hạn mức|không hợp lệ|thu hồi|Billing/i.test(msg);
-          if (isFatal) throw firstErr;
-          // Seamless 2nd pass on transient error or malformed payload
-          await new Promise((r) => setTimeout(r, 700));
-          validated = await requestOnce();
+    const runSingleBatch = async (
+      batchCount: number,
+      batchAngle: string,
+      extraRejectedHints: string[]
+    ) => {
+      const blacklist = buildCompressedBlacklist(runningPool, 200);
+      const requestOnce = async () => {
+        const safeHeaders = await buildSafeApiHeaders(geminiApiKey);
+        const res = await fetch('/api/ai/generate', {
+          method: 'POST',
+          headers: safeHeaders,
+          body: JSON.stringify({
+            mode,
+            count: batchCount,
+            focus_topic: questionFocusTopic.trim(),
+            batch_angle: batchAngle,
+            lesson: {
+              stt: lesson.stt,
+              lesson_code: lesson.lesson_code,
+              block_code: lesson.block_code,
+              title: lesson.title,
+              theory_markdown: theoryForAi,
+            },
+            existing_blacklist: blacklist,
+            rejected_hints: extraRejectedHints,
+            ai_feedback_rules: settings.ai_feedback_rules || [],
+            model: settings.gemini_model,
+            use_grounding: useGrounding,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const err = new Error(data.error || `Gemini API báo lỗi (HTTP ${res.status})`) as Error & { status?: number };
+          err.status = res.status;
+          throw err;
         }
+        const validated = validateBulkQuestionsJson(data.raw_json || '', lesson.stt);
+        if (!validated.valid) {
+          throw new Error(validated.errors[0] || 'Dữ liệu AI sinh ra chưa đúng cấu trúc chuẩn.');
+        }
+        return validated;
+      };
 
-        const matching = validated.questions.filter((q) => q.type === expectedType);
-        const toSave = (matching.length > 0 ? matching : validated.questions).slice(0, batchCount);
-        await upsertQuestions(toSave);
-        savedTotal += toSave.length;
-        for (const q of toSave) {
-          if (q.type === 'MCQ_SINGLE') sessionSummaries.push(`[MCQ] ${q.stem.slice(0, 220)}`);
-          else if (q.type === 'TRUE_FALSE_GROUP') sessionSummaries.push(`[Đúng/Sai] ${q.stem.slice(0, 140)}`);
-          else if (q.type === 'CLINICAL_CASE') sessionSummaries.push(`[Case] ${q.stem.slice(0, 160)}`);
-        }
-        if (mode !== 'case_1') setGenProgress({ done: Math.min(savedTotal, requestedCount), total: requestedCount });
-        if (batchSizes.length > 1) await new Promise((r) => setTimeout(r, 400));
+      let validated;
+      try {
+        validated = await requestOnce();
+      } catch (firstErr) {
+        const status = (firstErr as { status?: number })?.status;
+        const msg = firstErr instanceof Error ? firstErr.message : '';
+        const isFatal =
+          status === 400 ||
+          status === 401 ||
+          status === 403 ||
+          status === 429 ||
+          /API_KEY|hạn mức|không hợp lệ|thu hồi|Billing/i.test(msg);
+        if (isFatal) throw firstErr;
+        await new Promise((r) => setTimeout(r, 700));
+        validated = await requestOnce();
       }
 
+      const matching = validated.questions.filter((q) => q.type === expectedType);
+      const candidates = matching.length > 0 ? matching : validated.questions;
+
+      // Tier 2: Deterministic code deduplication before saving to state/DB
+      const { accepted, rejected, rejectedHints } = filterDuplicateCandidates(candidates, runningPool);
+      const toSave = accepted.slice(0, Math.max(0, requestedCount - savedTotal));
+
+      blockedDupTotal += rejected.length;
+      if (rejectedHints.length > 0) {
+        allRejectedHints.push(...rejectedHints);
+      }
+
+      if (toSave.length > 0) {
+        await upsertQuestions(toSave);
+        runningPool.push(...toSave);
+        savedTotal += toSave.length;
+      }
+      if (mode !== 'case_1') {
+        setGenProgress({ done: Math.min(savedTotal, requestedCount), total: requestedCount });
+      }
+    };
+
+    try {
+      // Sequential batches with distinct angles
+      for (let bIdx = 0; bIdx < batchSizes.length; bIdx++) {
+        const batchCount = batchSizes[bIdx];
+        const baseAngle = LESSON_BATCH_ANGLES[(bIdx + lessonQuestions.length) % LESSON_BATCH_ANGLES.length];
+        const sectionHint =
+          theoryHeadings.length > 0
+            ? ` | Ưu tiên mục lý thuyết: "${theoryHeadings[bIdx % theoryHeadings.length]}"`
+            : '';
+        await runSingleBatch(batchCount, `${baseAngle}${sectionHint}`, allRejectedHints);
+        if (batchSizes.length > 1 && bIdx < batchSizes.length - 1) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+
+      // Tier 3: At most 1 controlled refill pass if dedup filtered out questions
+      const missingCount = requestedCount - savedTotal;
+      if (mode !== 'case_1' && missingCount > 0 && blockedDupTotal > 0) {
+        const refillCount = Math.min(missingCount, 15);
+        const refillAngle = `Lượt bù câu còn thiếu (${refillCount} câu): khai thác các khía cạnh CHƯA ĐƯỢC HỎI như chống chỉ định hiếm, bẫy chẩn đoán phân biệt, xử trí biến chứng và đối tượng đặc biệt.`;
+        await new Promise((r) => setTimeout(r, 400));
+        await runSingleBatch(refillCount, refillAngle, allRejectedHints);
+      }
+
+      const dupSuffix = blockedDupTotal > 0 ? ` (đã chặn ${blockedDupTotal} câu trùng)` : '';
       if (mode === 'mcq_5') {
         if (quizFilter === 'TRUE_FALSE_GROUP') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${savedTotal} câu MCQ chuẩn Nội trú HMU!`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu MCQ mới${dupSuffix}`, 'success');
       } else if (mode === 'tf_1') {
         if (quizFilter === 'MCQ_SINGLE') setQuizFilter('all');
         setQuizCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${savedTotal} câu Đúng/Sai (4 ý HMU)!`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} câu Đúng/Sai mới${dupSuffix}`, 'success');
       } else {
         setActiveCaseIdx(clinicalCases.length);
         setCaseCreatorOpen(false);
-        showToast(`Đã tạo và lưu thêm ${savedTotal} Case lâm sàng (4 câu/case)!`, 'success');
+        showToast(`Đã lưu ${savedTotal}/${requestedCount} Case lâm sàng mới${dupSuffix}`, 'success');
       }
     } catch (err) {
       const base = err instanceof Error ? err.message : 'Không thể sinh câu hỏi bằng AI.';
@@ -2309,6 +2449,27 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   ))}
                 </div>
 
+                {totalQuizCount > 0 && (
+                  <button
+                    id="btn-toggle-bulk-select"
+                    type="button"
+                    onClick={() => {
+                      setBulkSelectMode((prev) => {
+                        if (prev) setSelectedQIds(new Set());
+                        return !prev;
+                      });
+                    }}
+                    className={cn(
+                      'inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-[11.5px] sm:text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer',
+                      bulkSelectMode
+                        ? 'bg-[#b91c1c] border-[#b91c1c] text-white'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-[#0f3d82]'
+                    )}
+                  >
+                    <span>{bulkSelectMode ? 'Hủy chọn' : 'Chọn nhiều'}</span>
+                  </button>
+                )}
+
                 <button
                   id="btn-toggle-quiz-creator"
                   type="button"
@@ -2670,6 +2831,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                         resetVersion={resetVersion}
                         onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
                         onDeleted={handleQuestionDeleted}
+                        selectMode={bulkSelectMode}
+                        selected={selectedQIds.has(q.id)}
+                        onToggleSelect={toggleSelectQuestion}
                       />
                     ))}
                   </div>
@@ -2712,6 +2876,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                             resetVersion={resetVersion}
                             onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
                             onDeleted={handleQuestionDeleted}
+                            selectMode={bulkSelectMode}
+                            selected={selectedQIds.has(q.id)}
+                            onToggleSelect={toggleSelectQuestion}
                           />
                         ))}
                       </div>
@@ -2758,6 +2925,9 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                             resetVersion={resetVersion}
                             onAnswered={(isCorrect) => handleQuestionAnswered(q.id, isCorrect)}
                             onDeleted={handleQuestionDeleted}
+                            selectMode={bulkSelectMode}
+                            selected={selectedQIds.has(q.id)}
+                            onToggleSelect={toggleSelectQuestion}
                           />
                         ))}
                       </div>
@@ -2765,6 +2935,120 @@ export default function LessonDetailPage({ params }: { params: Promise<{ stt: st
                   </section>
                 )}
               </>
+            )}
+
+            {/* Floating Bulk Delete Action Bar (positioned cleanly above iOS bottom nav + safe-area) */}
+            {bulkSelectMode && (
+              <div
+                className={cn(
+                  'fixed inset-x-0 z-40 px-3 pointer-events-none transition-all',
+                  !zenMode && 'lg:pl-64',
+                  !zenMode
+                    ? 'bottom-[calc(4.35rem+env(safe-area-inset-bottom))] lg:bottom-4'
+                    : 'bottom-[max(0.75rem,env(safe-area-inset-bottom))]'
+                )}
+              >
+                <div className="pointer-events-auto max-w-2xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-bold text-[#0f3d82] dark:text-[#93c5fd] font-mono tabular-nums px-2 py-1 rounded-lg bg-[#f0f5ff] dark:bg-blue-950/60">
+                      Đã chọn {selectedQIds.size}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllDisplayed}
+                      className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#0f3d82] cursor-pointer"
+                    >
+                      Chọn tất cả
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedQIds(new Set())}
+                      disabled={selectedQIds.size === 0}
+                      className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-300 disabled:opacity-40 cursor-pointer"
+                    >
+                      Bỏ chọn
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSelectDuplicateQuestions}
+                      className="h-7 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+                    >
+                      Chọn bản trùng
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={selectedQIds.size === 0 || bulkDeleting}
+                    onClick={() => setBulkConfirmOpen(true)}
+                    className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-xl bg-[#b91c1c] hover:bg-[#991b1b] disabled:opacity-40 text-white text-xs font-bold cursor-pointer shadow-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Xóa ({selectedQIds.size})
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Bulk Delete Confirmation Modal */}
+            {bulkConfirmOpen && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                className="fixed inset-0 z-[100] bg-slate-950/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
+                onClick={() => !bulkDeleting && setBulkConfirmOpen(false)}
+              >
+                <div
+                  className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-5 space-y-3.5 shadow-2xl"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="space-y-1">
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                      Xác nhận xóa {selectedQIds.size} câu hỏi?
+                    </h3>
+                    <p className="text-xs text-rose-700 dark:text-rose-300">
+                      Các câu đã chọn sẽ bị xóa vĩnh viễn và đồng bộ xóa trên mọi thiết bị.
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-3 space-y-1.5 max-h-44 overflow-y-auto">
+                    {displayedTab2Questions
+                      .filter((q) => selectedQIds.has(q.id))
+                      .slice(0, 5)
+                      .map((q, i) => (
+                        <div key={q.id} className="text-xs text-slate-700 dark:text-slate-300 line-clamp-1">
+                          <span className="font-mono font-bold text-slate-500 mr-1.5">{i + 1}.</span>
+                          {q.stem}
+                        </div>
+                      ))}
+                    {selectedQIds.size > 5 && (
+                      <div className="text-[11px] font-semibold text-slate-500 pt-0.5">
+                        … và {selectedQIds.size - 5} câu hỏi khác
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={bulkDeleting}
+                      onClick={() => setBulkConfirmOpen(false)}
+                      className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkDeleting}
+                      onClick={() => void handleConfirmBulkDelete()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#b91c1c] hover:bg-[#991b1b] disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {bulkDeleting ? 'Đang xóa...' : `Xóa vĩnh viễn ${selectedQIds.size} câu`}
+                    </button>
+                  </div>
+                </div>
+              </div>
             )}
           </ContentProtection>
         )}
